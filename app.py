@@ -195,31 +195,73 @@ def remote_note(path):
 # 阅读页数据源快照: 同一目录+子目录开关只构造一次。
 # 目录/元数据变化由 invalidate_reader_snapshot() 主动失效。
 READER_SNAPSHOTS = {}          # key -> {"items": [...], "in_dir": int, "at": float}
-READER_SNAPSHOT_LOCK = threading.Lock()
+READER_SNAPSHOT_LOCK = threading.RLock()
 READER_VIEW_CACHE = {}         # key -> {"items": [...], "groups": [...]}
 READER_VIEW_LOCK = threading.Lock()
 
 
+def _reader_paths_overlap(a, b):
+    a = str(a or "").rstrip("/")
+    b = str(b or "").rstrip("/")
+    if not a or not b:
+        return False
+    return a == b or a.startswith(b + "/") or b.startswith(a + "/")
+
+
 def _reader_cache_files_for(src_dir):
-    """返回该目录(含子目录开关)的所有磁盘快照文件。"""
+    """返回该目录两个快照开关对应的磁盘缓存文件。"""
     try:
-        base = os.path.join(BASE, "manga_cache", "reader_snapshots")
-        if not os.path.isdir(base):
-            return []
-        raw = src_dir.rstrip("/")
-        h = hashlib.sha1(raw.encode("utf-8")).hexdigest()[:20]
-        return [os.path.join(base, h + ".json.gz"),
-                os.path.join(base, h + "_sub.json.gz")]
+        return [_reader_snapshot_cache_path(src_dir, False),
+                _reader_snapshot_cache_path(src_dir, True)]
     except Exception:
         return []
 
 
-def invalidate_reader_snapshot(src_dir=None):
-    """数据变化后调用: 直接删除相关磁盘缓存 + 清内存。
+def _reader_known_cache_roots():
+    roots = set()
+    for key in list(READER_SNAPSHOTS):
+        roots.add(key.rsplit("|", 1)[0].rstrip("/"))
+    try:
+        last = globals().get("LAST_SCAN") or {}
+        for root in (last.get("dirs") or []):
+            if root:
+                roots.add(str(root).rstrip("/"))
+    except Exception:
+        pass
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        try:
+            rows = conn.execute("SELECT DISTINCT root FROM dir_listing").fetchall()
+        finally:
+            conn.close()
+        for row in rows:
+            if row and row[0]:
+                roots.add(str(row[0]).rstrip("/"))
+    except Exception:
+        pass
+    return roots
 
-    src_dir 为受影响路径: 清掉所有与它相交的 reader 快照。
+
+def _reader_affected_roots(src_dir):
+    changed = str(src_dir or "").rstrip("/")
+    roots = {changed} if changed else set()
+    for root in _reader_known_cache_roots():
+        if _reader_paths_overlap(root, changed):
+            roots.add(root)
+    with READER_SNAPSHOT_LOCK:
+        keys = list(READER_SNAPSHOTS)
+    for key in keys:
+        root = key.rsplit("|", 1)[0].rstrip("/")
+        if _reader_paths_overlap(root, changed):
+            roots.add(root)
+    return roots
+
+
+def invalidate_reader_snapshot(src_dir=None):
+    """数据变化后调用: 只删除与 src_dir 相交的已有快照 + 清视图缓存。
+
     - None: 全部清
-    - 有值: 缓存目录 == 它 / 在它下面 / 它的父目录含它, 都清
+    - 有值: 缓存目录 == 它 / 在它下面 / 它的父目录含它, 才算受影响
     """
     with READER_SNAPSHOT_LOCK:
         with READER_VIEW_LOCK:
@@ -237,24 +279,17 @@ def invalidate_reader_snapshot(src_dir=None):
                 pass
             return
         changed = str(src_dir).rstrip("/")
-        for k in list(READER_SNAPSHOTS):
-            cache_dir = k.split("|", 1)[0].rstrip("/")
-            if (cache_dir == changed
-                    or cache_dir.startswith(changed + "/")
-                    or changed.startswith(cache_dir + "/")):
-                READER_SNAPSHOTS.pop(k, None)
-        # 删除可能相关的磁盘缓存文件
-        try:
-            base = os.path.join(BASE, "manga_cache", "reader_snapshots")
-            if os.path.isdir(base):
-                for fn in os.listdir(base):
-                    if not fn.endswith(".json.gz"):
-                        continue
-                    # 粗暴但可靠: 删除所有快照, 下次按需重建
-                    try: os.remove(os.path.join(base, fn))
-                    except OSError: pass
-        except Exception:
-            pass
+        affected = _reader_affected_roots(changed)
+        for key in list(READER_SNAPSHOTS):
+            root = key.rsplit("|", 1)[0].rstrip("/")
+            if _reader_paths_overlap(root, changed):
+                READER_SNAPSHOTS.pop(key, None)
+        for root in affected:
+            for path in _reader_cache_files_for(root):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
 
 
 def _reader_natural_key(s):
@@ -398,6 +433,30 @@ def _reader_get_snapshot(src_dir, subdirs, force=False):
     return dict(snap)
 
 
+def refresh_reader_snapshot(src_dir):
+    """数据变化后刷新已有快照: 有缓存就删掉重建, 没有就跳过。"""
+    affected = _reader_affected_roots(src_dir)
+    existed = {}
+    for root in affected:
+        subs = [subdirs for subdirs in (False, True)
+                if os.path.exists(_reader_snapshot_cache_path(root, subdirs))]
+        if subs:
+            existed[root] = subs
+    with READER_SNAPSHOT_LOCK:
+        memory_exists = any(
+            _reader_paths_overlap(key.rsplit("|", 1)[0], src_dir)
+            for key in READER_SNAPSHOTS)
+    if not existed and not memory_exists:
+        return
+    invalidate_reader_snapshot(src_dir)
+    for root, subs in existed.items():
+        for subdirs in subs:
+            try:
+                _reader_get_snapshot(root, subdirs, force=False)
+            except Exception:
+                pass
+
+
 # ================================================================ API
 
 class API:
@@ -471,71 +530,83 @@ class API:
             conn.close()
         remote = {}
         for root, fj in rows:
-            prefix = ""
-            if root.rstrip("/") != compare_root.rstrip("/"):
-                prefix = root[len(compare_root.rstrip("/")):].strip("/") + "/"
             for x in json.loads(fj or "[]"):
                 nm = x.get("name")
                 if not nm:
                     continue
                 remote.setdefault(nm, []).append({
                     "name": nm, "size": int(x.get("size") or 0),
-                    "path": prefix + nm, "root": root,
+                    "path": nm, "root": root,
                 })
 
-        conn = sqlite3.connect(DB_PATH)
-        try:
-            meta_names = {r[0] for r in conn.execute(
-                "SELECT name FROM archives WHERE has_meta=1 AND error IS NULL")}
-        finally:
-            conn.close()
+        def norm_upload_name(nm):
+            return suffix_re.sub(lambda m: m.group(2), str(nm or ""))
+        remote_norm = {}
+        for nm, arr in remote.items():
+            remote_norm.setdefault(norm_upload_name(nm), []).extend(arr)
 
-        upload, no_meta = [], []
+        upload, no_meta, larger = [], [], []
         for it in items:
-            if not it.get("local_has_meta"):
-                no_meta.append(dict(it, action="pending",
-                                    reason="本地文件无元数据"))
-                continue
-            candidates = remote.get(it["name"], [])
+            it_name = it["name"]
+            candidates = (remote.get(it_name)
+                          or remote_norm.get(norm_upload_name(it_name)) or [])
             if not candidates:
-                upload.append(dict(it, action="upload", reason="远程不存在"))
+                if not it.get("local_has_meta"):
+                    no_meta.append(dict(it, action="pending",
+                                        reason="本地文件无元数据"))
+                else:
+                    upload.append(dict(it, action="upload", reason="远程不存在"))
+                continue
+            if not it.get("local_has_meta"):
+                delete.append(dict(it, action="delete_local",
+                                   reason="远程同名但本地无元数据",
+                                   remote=max(candidates, key=lambda r: r["size"])))
+                continue
+            remote_best = max(candidates, key=lambda r: r["size"])
+            if it["size"] > remote_best["size"]:
+                larger.append(dict(it, action="pending_replace_larger",
+                                   reason="本地有元数据且更大, 可能更完整",
+                                   remote=remote_best))
                 continue
             same = [r for r in candidates if r["size"] == it["size"]]
             if same:
                 delete.append(dict(it, action="delete_local",
                                    reason="远程同名同大小", remote=same[0]))
                 continue
-            if it["name"] in meta_names:
-                delete.append(dict(it, action="delete_local",
-                                   reason="数据库已有元数据",
-                                   remote=candidates[0]))
-                continue
-            upload.append(dict(it, action="replace_remote",
-                               reason="远程同名不同大小且无元数据",
-                               remote=candidates[0]))
+            delete.append(dict(it, action="delete_local",
+                               reason="远程同名且本地不大于远程",
+                               remote=remote_best))
 
         plan_id = f"upload_plan_{int(time.time() * 1000)}"
         UPLOAD_PLANS[plan_id] = {
             "local_dir": local_dir, "recursive": bool(recursive),
             "target_root": target_root, "compare_root": compare_root,
             "upload": upload, "delete": delete, "no_meta": no_meta,
+            "larger": larger,
         }
         write_op_log("上传比对", {"plan_id": plan_id,
                               "local_count": len(items),
                               "upload": len(upload), "delete": len(delete),
-                              "no_meta": len(no_meta)})
+                              "no_meta": len(no_meta), "larger": len(larger)})
         return {"plan_id": plan_id, "local_count": len(items),
                 "remote_count": len(remote),
                 "renamed_count": len(renamed),
                 "upload_count": len(upload), "delete_count": len(delete),
                 "no_meta_count": len(no_meta),
-                "upload": upload, "delete": delete, "no_meta": no_meta}
+                "larger_count": len(larger),
+                "upload": upload, "delete": delete, "no_meta": no_meta,
+                "larger": larger}
 
     @staticmethod
-    def upload_start(plan_id):
+    def upload_start(plan_id, upload_items=None):
         plan = UPLOAD_PLANS.get(plan_id)
         if not plan:
             return {"error": "无效 plan_id"}
+        if isinstance(upload_items, list):
+            # 前端可能把"本地更大"等列表里的项手动加入待上传,
+            # 实际上传必须以当前界面为准。
+            plan = dict(plan)
+            plan["upload"] = upload_items
         uid = f"upload_{int(time.time() * 1000)}"
         UPLOAD_WORKERS[uid] = {"running": True, "log": [], "result": None,
             "progress": {"phase": "准备", "done": 0, "total": 0, "current": ""}}
@@ -551,14 +622,52 @@ class API:
             if total is not None: p["total"] = total
             if current is not None: p["current"] = current
 
-        def add_to_dir_cache(name, size):
+        def remove_from_dir_cache(root, rel):
+            """远程删除成功后, 立刻从对应目录缓存删掉这一条。"""
+            try:
+                root = str(root or "").rstrip("/")
+                rel = str(rel or "").strip("/")
+                if not root or not rel:
+                    return
+                if "/" in rel:
+                    dir_part, name = os.path.split(rel)
+                else:
+                    dir_part, name = "", rel
+                cache_root = root + ("/" + dir_part if dir_part else "")
+                conn = sqlite3.connect(DB_PATH)
+                try:
+                    row = conn.execute(
+                        "SELECT files_json FROM dir_listing WHERE root=?",
+                        (cache_root,)).fetchone()
+                    if not row or not row[0]:
+                        return
+                    listing = json.loads(row[0])
+                    kept = [x for x in listing if str(x.get("name")) != name]
+                    if len(kept) == len(listing):
+                        return
+                    conn.execute("""INSERT INTO dir_listing (root,files_json,updated_at)
+                        VALUES (?,?,?) ON CONFLICT(root) DO UPDATE SET
+                        files_json=excluded.files_json, updated_at=excluded.updated_at""",
+                        (cache_root, json.dumps(kept, ensure_ascii=False),
+                         time.time()))
+                    conn.commit()
+                finally:
+                    conn.close()
+            except Exception as ex:
+                log(f"  · 目录缓存即时删除失败 {root}/{rel}: {ex}")
+
+        def add_to_dir_cache(root, rel, size):
             """上传成功一个就立刻写缓存, 中途重启也不会丢记录。"""
+            root = str(root or plan["target_root"]).rstrip("/")
+            rel = str(rel or "").strip("/")
+            dir_part, name = (os.path.split(rel) if "/" in rel else ("", rel))
+            cache_root = root + ("/" + dir_part if dir_part else "")
             try:
                 conn = sqlite3.connect(DB_PATH)
                 try:
                     row = conn.execute(
                         "SELECT files_json FROM dir_listing WHERE root=?",
-                        (plan["target_root"],)).fetchone()
+                        (cache_root,)).fetchone()
                     listing = json.loads(row[0]) if row and row[0] else []
                     if any(str(x.get("name")) == name for x in listing):
                         return
@@ -567,7 +676,7 @@ class API:
                     conn.execute("""INSERT INTO dir_listing (root,files_json,updated_at)
                         VALUES (?,?,?) ON CONFLICT(root) DO UPDATE SET
                         files_json=excluded.files_json, updated_at=excluded.updated_at""",
-                        (plan["target_root"],
+                        (cache_root,
                          json.dumps(listing, ensure_ascii=False), time.time()))
                     conn.commit()
                 finally:
@@ -577,7 +686,7 @@ class API:
 
         def worker():
             result = {"ok": 0, "fail": 0, "results": [],
-                      "delete": plan["delete"]}
+                      "delete": plan["delete"], "cache_changed": False}
             try:
                 scan_targets = [x["path"] for x in plan["upload"]]
                 if scan_targets:
@@ -610,26 +719,36 @@ class API:
                     name, path = it["name"], it["path"]
                     progress("上传", ui - 1, total_upload, name)
                     rel = name
-                    if it.get("action") == "replace_remote" and it.get("remote"):
-                        old = it["remote"].get("path") or name
-                        if "/" in old:
-                            rel = old
+                    delete_ok = True
                     if it.get("action") == "replace_remote" and it.get("remote"):
                         old_info = it["remote"]
                         old_root = old_info.get("root") or plan["compare_root"]
                         old_rel = old_info.get("name") or name
+                        old_full = src_layer.join(old_root, old_rel)
                         try:
                             old_source = src_layer.get_source(old_root)
                             ret, msg = old_source.delete(old_rel)
-                            log(f"  · 删除远程旧文件 {old_root}/{old_rel}: {ret} {msg}")
+                            log(f"  · 删除远程旧文件 {old_full}: {ret} {msg}")
+                            if ret == "ok":
+                                result["cache_changed"] = True
+                                remove_from_dir_cache(old_root, old_rel)
+                            else:
+                                delete_ok = False
+                                log(f"  ✗ 远程旧文件删除失败, 跳过上传: {name}")
                         except Exception as ex:
-                            log(f"  · 删除远程旧文件失败 {old_root}/{old_rel}: {ex}")
+                            delete_ok = False
+                            log(f"  ✗ 删除远程旧文件失败, 跳过上传 {old_full}: {ex}")
+                    if not delete_ok:
+                        result["fail"] += 1
+                        result["results"].append((path, "fail", "远程旧文件删除失败"))
+                        continue
                     log(f"  ↑ 上传 {path} -> {rel}")
                     ret, msg = source.upload(rel, path)
                     if ret == "ok":
                         result["ok"] += 1
+                        result["cache_changed"] = True
                         result["results"].append((path, "ok", msg))
-                        add_to_dir_cache(name, it["size"])
+                        add_to_dir_cache(plan["target_root"], rel, it["size"])
                     else:
                         result["fail"] += 1
                         result["results"].append((path, "fail", msg))
@@ -642,8 +761,19 @@ class API:
             finally:
                 progress("完成", UPLOAD_WORKERS[uid]["progress"]["total"],
                          UPLOAD_WORKERS[uid]["progress"]["total"], "")
-                if result.get("ok"):
-                    invalidate_reader_snapshot(plan.get("target_root"))
+                if result.get("cache_changed"):
+                    affected = []
+                    for rel_root in (plan.get("target_root"),
+                                     plan.get("compare_root")):
+                        if rel_root and rel_root not in affected:
+                            affected.append(rel_root)
+                    for it in plan.get("upload") or []:
+                        remote = it.get("remote") or {}
+                        root = remote.get("root")
+                        if root and root not in affected:
+                            affected.append(root)
+                    for root in affected:
+                        refresh_reader_snapshot(root)
                 UPLOAD_WORKERS[uid]["result"] = result
                 UPLOAD_WORKERS[uid]["running"] = False
                 write_op_log("上传结束", {"upload_id": uid,
@@ -735,14 +865,7 @@ class API:
                     LAST_SCAN["dirs"] = list(dirs)
                     LAST_SCAN["at"] = time.strftime("%Y-%m-%d %H:%M:%S")
                     for d in dirs:
-                        invalidate_reader_snapshot(d)
-                    # 扫描完成后提前构建 reader 快照, 避免首次打开阅读页再构建
-                    for d in dirs:
-                        for subdirs in (False, True):
-                            try:
-                                _reader_get_snapshot(d, subdirs, force=False)
-                            except Exception:
-                                pass
+                        refresh_reader_snapshot(d)
             except Exception as ex:
                 w["stats"] = {"error": str(ex)}
             finally:
@@ -2152,6 +2275,14 @@ body.rd-open .nav{display:none}
   </div>
   <div class="card">
     <div class="row" style="justify-content:space-between">
+      <b>本地更大, 待确认替换远程 <span id="up-larger-count" style="color:#e65100"></span></b>
+      <button class="outline" onclick="upLargerAll()" style="background:#e65100;color:#fff;border-color:#e65100">全部加入待上传</button>
+    </div>
+    <div id="up-larger-list" style="font-size:12px;line-height:1.6"></div>
+    <div id="up-larger-pager" style="font-size:12px;color:#666;text-align:center;margin-top:6px"></div>
+  </div>
+  <div class="card">
+    <div class="row" style="justify-content:space-between">
       <b>待上传 <span id="up-upload-count" style="color:#1976d2"></span></b>
       <button class="outline" id="up-upload-more" onclick="upMoreAll('upload')" style="display:none">展开更多</button>
     </div>
@@ -2276,7 +2407,7 @@ function confirmDeleteDups(){
     });
 }
 let upPlanId=null, upUploadId=null, upPollTimer=null, upDeletePaths=[];
-let upUploadItems=[], upDeleteItems=[], upNoMetaItems=[], upNoMetaLimit=10;
+let upUploadItems=[], upDeleteItems=[], upNoMetaItems=[], upLargerItems=[], upNoMetaLimit=10, upLargerLimit=10;
 let upGroupLimits={upload:{},delete:{}};
 const UP_HIST_KEYS={local:'manga_upload_local_hist',target:'manga_upload_target_hist',compare:'manga_upload_compare_hist'};
 function upV(id){const e=document.getElementById(id);return e?e.value.trim():''}
@@ -2367,6 +2498,38 @@ function upNoMetaAll(){
   upNoMetaItems=[];
   upRenderNoMeta();upRenderList('upload');
 }
+function upRenderLarger(){
+  const items=upLargerItems;
+  const box=document.getElementById('up-larger-list');
+  const pager=document.getElementById('up-larger-pager');
+  document.getElementById('up-larger-count').textContent='('+items.length+')';
+  box.innerHTML=items.slice(0,upLargerLimit).map(x=>
+    '<div>'+esc(x.name)+' <span style="color:#666">'+fmtSize(x.size)+'</span> '+
+    '<span style="color:#999">远程 '+fmtSize(x.remote&&x.remote.size)+'</span> '+
+    '<button class="outline" style="padding:2px 8px;font-size:12px" onclick="upLargerAdd(\''+encodeURIComponent(x.path)+'\')">加入待上传</button> '+
+    '<button class="outline" style="padding:2px 8px;font-size:12px" onclick="upLargerIgnore(\''+encodeURIComponent(x.path)+'\')">忽略×</button></div>').join('')||'无';
+  pager.textContent=items.length>upLargerLimit?'显示 '+Math.min(upLargerLimit,items.length)+' / '+items.length+'':'';
+}
+function upLargerAdd(enc){
+  const path=decodeURIComponent(enc);
+  const idx=upLargerItems.findIndex(x=>x.path===path);
+  if(idx<0)return;
+  const it=upLargerItems.splice(idx,1)[0];
+  it.action='replace_remote';it.reason='本地更大, 确认替换远程';
+  upUploadItems.push(it);
+  upRenderLarger();upRenderList('upload');
+}
+function upLargerIgnore(enc){
+  const path=decodeURIComponent(enc);
+  upLargerItems=upLargerItems.filter(x=>x.path!==path);
+  upRenderLarger();
+}
+function upLargerAll(){
+  if(!upLargerItems.length)return;
+  upLargerItems.forEach(x=>{x.action='replace_remote';x.reason='本地更大, 确认替换远程';upUploadItems.push(x)});
+  upLargerItems=[];
+  upRenderLarger();upRenderList('upload');
+}
 function upMoreOne(kind, reasonEnc){
   const reason=decodeURIComponent(reasonEnc);
   if(!upGroupLimits[kind])upGroupLimits[kind]={};
@@ -2403,21 +2566,22 @@ function upPrepare(){
       if(d.error){alert(d.error);document.getElementById('up-summary').textContent=d.error;return}
       if(d.remote_count===0 && !confirm('警告: 比对范围内一个远程文件都没读到(remote_count=0)。\n请确认远程路径填对了。仍要继续吗？'))return;
       upPlanId=d.plan_id;upUploadId=null;
-      upUploadItems=d.upload||[];upDeleteItems=d.delete||[];upNoMetaItems=d.no_meta||[];
-      upGroupLimits={upload:{},delete:{}};upNoMetaLimit=10;
+      upUploadItems=d.upload||[];upDeleteItems=d.delete||[];upNoMetaItems=d.no_meta||[];upLargerItems=d.larger||[];
+      upGroupLimits={upload:{},delete:{}};upNoMetaLimit=10;upLargerLimit=10;
       upHistPush('local',body.local_dir);upHistPush('target',body.target_root);
       upHistPush('compare',body.compare_root);
       document.getElementById('up-summary').textContent=
         '本地 '+d.local_count+' 个, 已重命名 '+(d.renamed_count||0)+' 个, '+
-        '无元数据 '+d.no_meta_count+' 个, 待上传 '+d.upload_count+' 个, 待删除 '+d.delete_count+' 个';
-      upRenderNoMeta();upRenderList('upload');upRenderList('delete');
+        '无元数据 '+d.no_meta_count+' 个, 本地更大 '+d.larger_count+' 个, '+
+        '待上传 '+d.upload_count+' 个, 待删除 '+d.delete_count+' 个';
+      upRenderNoMeta();upRenderLarger();upRenderList('upload');upRenderList('delete');
       document.getElementById('up-log').innerHTML='';
     });
 }
 function upStart(){
   if(!upPlanId){alert('请先获取文件列表并比对');return}
   fetch('/api/upload/start',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({plan_id:upPlanId})}).then(r=>r.json()).then(d=>{
+    body:JSON.stringify({plan_id:upPlanId,upload_items:upUploadItems})}).then(r=>r.json()).then(d=>{
       if(d.error){alert(d.error);return}
       upUploadId=d.upload_id;
       document.getElementById('up-progress-box').style.display='block';
@@ -4146,7 +4310,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(result)
             return
         if path == "/api/upload/start":
-            result = API.upload_start(body.get("plan_id", ""))
+            result = API.upload_start(body.get("plan_id", ""),
+                                      body.get("upload_items"))
             self._json(result)
             return
         if path == "/api/upload/delete":
