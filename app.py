@@ -266,6 +266,10 @@ def invalidate_reader_snapshot(src_dir=None):
     with READER_SNAPSHOT_LOCK:
         with READER_VIEW_LOCK:
             READER_VIEW_CACHE.clear()
+        with READER_DIR_LOCK:
+            for cached_root in list(READER_DIR_CACHE):
+                if src_dir is None or _reader_paths_overlap(cached_root, src_dir):
+                    READER_DIR_CACHE.pop(cached_root, None)
         if src_dir is None:
             READER_SNAPSHOTS.clear()
             try:
