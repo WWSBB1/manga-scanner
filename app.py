@@ -461,6 +461,42 @@ def refresh_reader_snapshot(src_dir):
                 pass
 
 
+def remove_dir_listing_entry(full_path):
+    """删除成功后, 同步从 dir_listing 清掉对应缓存项。"""
+    try:
+        full_path = str(full_path or "").strip()
+        if not full_path:
+            return None
+        if src_layer.is_remote(full_path):
+            root, name = os.path.split(full_path)
+            root = root.rstrip("/")
+        else:
+            root, name = os.path.split(os.path.abspath(full_path))
+        if not root or not name:
+            return None
+        conn = sqlite3.connect(DB_PATH)
+        try:
+            row = conn.execute(
+                "SELECT files_json FROM dir_listing WHERE root=?",
+                (root,)).fetchone()
+            if not row or not row[0]:
+                return root
+            listing = json.loads(row[0] or "[]")
+            kept = [x for x in listing if str(x.get("name")) != name]
+            if len(kept) == len(listing):
+                return root
+            conn.execute("""INSERT INTO dir_listing (root,files_json,updated_at)
+                VALUES (?,?,?) ON CONFLICT(root) DO UPDATE SET
+                files_json=excluded.files_json, updated_at=excluded.updated_at""",
+                (root, json.dumps(kept, ensure_ascii=False), time.time()))
+            conn.commit()
+            return root
+        finally:
+            conn.close()
+    except Exception:
+        return None
+
+
 # ================================================================ API
 
 class API:
@@ -4324,19 +4360,26 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"error": "没有要删除的文件"})
                 return
             ok, fail, results = 0, 0, []
+            affected_roots = []
             for full in paths:
                 full = str(full).strip()
                 if not full:
                     continue
                 try:
                     os.remove(full)
+                    root = remove_dir_listing_entry(full)
+                    if root:
+                        affected_roots.append(root)
                     ok += 1
                     results.append((full, "ok", "已删除"))
                 except Exception as ex:
                     fail += 1
                     results.append((full, "fail", str(ex)[:200]))
             if ok:
-                invalidate_reader_snapshot()
+                for root in affected_roots:
+                    refresh_reader_snapshot(root)
+                if not affected_roots:
+                    invalidate_reader_snapshot()
             write_op_log("确认删除上传重复文件", {"ok": ok, "fail": fail,
                                           "paths": paths})
             self._json({"ok": ok, "fail": fail, "results": results})
@@ -4347,6 +4390,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"error": "没有要删除的文件"})
                 return
             ok, fail, results = 0, 0, []
+            affected_roots = []
             for full in paths:
                 full = str(full).strip()
                 if not full:
@@ -4364,18 +4408,27 @@ class Handler(BaseHTTPRequestHandler):
                         if ret == "ok":
                             ok += 1
                             results.append((full, "ok", msg))
+                            root = remove_dir_listing_entry(full)
+                            if root:
+                                affected_roots.append(root)
                         else:
                             fail += 1
                             results.append((full, "fail", msg))
                     else:
                         os.remove(full)
+                        root = remove_dir_listing_entry(full)
+                        if root:
+                            affected_roots.append(root)
                         ok += 1
                         results.append((full, "ok", "已删除"))
                 except Exception as ex:
                     fail += 1
                     results.append((full, "fail", str(ex)[:200]))
             if ok:
-                invalidate_reader_snapshot()
+                for root in affected_roots:
+                    refresh_reader_snapshot(root)
+                if not affected_roots:
+                    invalidate_reader_snapshot()
             write_op_log("确认删除重复文件", {"ok": ok, "fail": fail,
                                        "paths": paths})
             self._json({"ok": ok, "fail": fail, "results": results})
