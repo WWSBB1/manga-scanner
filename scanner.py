@@ -1237,23 +1237,80 @@ def scan_dirs(dirs, db_path=DEFAULT_DB, log=print, rescan=False,
         all_paths = {}
         for it in items:
             all_paths.setdefault(it["name"], []).append(it["path"])
-        for (_name, size), paths in seen_paths.items():
-            ordered = sorted(paths)
-            m = suffix_re.search(_name)
-            if m:
-                base = suffix_re.sub("." + m.group(2), _name)
-                if base in name_pool:
-                    dup_candidates.append({
-                        "name": _name, "size": size, "base": base,
-                        "reason": "suffix", "keep": found_paths.get(base, base),
-                        "delete": ordered, "need_meta": False,
-                    })
+        path_meta = {}
+        for it in items:
+            path_meta[it["path"]] = {
+                "name": it["name"],
+                "size": int(it.get("size") or 0),
+                "src": it.get("src"),
+                "rel": it.get("rel"),
+            }
+
+        def dup_file_info(path):
+            info = path_meta.get(path, {})
+            name = info.get("name") or os.path.basename(path)
+            rel = info.get("rel")
+            if not rel and info.get("src") is None:
+                rel = os.path.basename(path)
+            return {"path": path, "name": name,
+                    "size": int(info.get("size") or 0),
+                    "src": info.get("src"), "rel": rel,
+                    "renameable": bool(suffix_re.search(name))}
+
+        # 带序号的重复必须按“去掉序号后的基础名”聚成一组:
+        # xxx.zip / xxx(1).zip / xxx(2).zip 应该是一组多张缩略图。
+        suffix_groups = {}
+        suffix_member_names = set()
+        for path, info in path_meta.items():
+            name = info.get("name") or os.path.basename(path)
+            m = suffix_re.search(name)
+            if not m:
+                continue
+            base = suffix_re.sub("." + m.group(2), name)
+            if base not in name_pool:
+                continue
+            group = suffix_groups.setdefault(base, {"paths": set()})
+            group["paths"].add(path)
+            suffix_member_names.add(name)
+            suffix_member_names.add(base)
+
+        for base, group in suffix_groups.items():
+            base_paths = all_paths.get(base) or []
+            base_path = found_paths.get(base) or (base_paths[-1] if base_paths else None)
+            if not base_path:
+                continue
+            files = []
+            seen_files = set()
+            for p in base_paths + [base_path] + sorted(group["paths"]):
+                if p in seen_files:
                     continue
+                seen_files.add(p)
+                files.append(dup_file_info(p))
+            if len(files) < 2:
+                continue
+            delete_paths = sorted(p for p in group["paths"] if p != base_path)
+            if not delete_paths:
+                continue
+            size_info = path_meta.get(base_path, {})
+            size = int(size_info.get("size") or 0)
+            dup_candidates.append({
+                "name": base, "size": size, "base": base,
+                "reason": "suffix", "keep": base_path,
+                "delete": delete_paths, "files": files,
+                "need_meta": False,
+            })
+
+        for (_name, size), paths in seen_paths.items():
+            if _name in suffix_member_names:
+                continue
+            ordered = sorted(paths)
+            files = [dup_file_info(p) for p in ordered]
             if size <= 0 or len(paths) < 2:
                 continue
             dup_candidates.append({"name": _name, "size": size,
                                    "reason": "same", "keep": ordered[0],
-                                   "delete": ordered[1:], "need_meta": True})
+                                   "delete": ordered[1:], "files": files,
+                                   "need_meta": True})
         if dup_candidates:
             emit(f"发现待删除候选 {len(dup_candidates)} 组(仅记录, 不自动删除)")
         return {"total": len(items), "todo": len(todo), "done": done,

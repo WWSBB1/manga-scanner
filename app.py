@@ -673,21 +673,17 @@ class API:
                 base_name = suffix_re.sub(m.group(2), name)
                 base_path = os.path.join(os.path.dirname(path), base_name)
                 if os.path.exists(base_path):
+                    # 不在这里直接判删除: 带序号文件可能是不同漫画,
+                    # 留到冲突组里显示缩略图, 由用户决定重命名保留或删除。
+                    pass
+                else:
                     try:
-                        size = os.path.getsize(path)
-                    except OSError:
-                        size = 0
-                    delete.append({"path": path, "name": name, "size": size,
-                                   "action": "delete_local",
-                                   "reason": "本地序号重复, 无序号文件已存在"})
-                    continue
-                try:
-                    os.rename(path, base_path)
-                    renamed.append((name, base_name))
-                    path, name = base_path, base_name
-                except OSError as ex:
-                    write_op_log("上传序号文件重命名失败",
-                                 {"path": path, "error": str(ex)})
+                        os.rename(path, base_path)
+                        renamed.append((name, base_name))
+                        path, name = base_path, base_name
+                    except OSError as ex:
+                        write_op_log("上传序号文件重命名失败",
+                                     {"path": path, "error": str(ex)})
             try:
                 size = os.path.getsize(path)
             except OSError:
@@ -705,8 +701,22 @@ class API:
             except Exception:
                 return False
 
+        conn = sqlite3.connect(DB_PATH)
+        try:
+            titles = {r[0]: r[1] for r in conn.execute(
+                "SELECT a.name,m.title FROM archives a "
+                "JOIN meta m ON m.archive_id=a.id WHERE m.title IS NOT NULL")}
+        finally:
+            conn.close()
+
         for it in items:
             it["local_has_meta"] = local_has_meta(it["path"])
+            it["title"] = titles.get(it["name"]) or ""
+            try:
+                it["rel"] = os.path.relpath(it["path"], local_dir).replace(os.sep, "/")
+            except Exception:
+                it["rel"] = it["name"]
+            it["renameable"] = bool(suffix_re.search(it["name"]))
 
         conn = sqlite3.connect(DB_PATH)
         try:
@@ -732,7 +742,7 @@ class API:
         for nm, arr in remote.items():
             remote_norm.setdefault(norm_upload_name(nm), []).extend(arr)
 
-        upload, no_meta, larger = [], [], []
+        upload, no_meta, larger, pending_conflict = [], [], [], []
         for it in items:
             it_name = it["name"]
             candidates = (remote.get(it_name)
@@ -745,9 +755,9 @@ class API:
                     upload.append(dict(it, action="upload", reason="远程不存在"))
                 continue
             if not it.get("local_has_meta"):
-                delete.append(dict(it, action="delete_local",
-                                   reason="远程同名但本地无元数据",
-                                   remote=max(candidates, key=lambda r: r["size"])))
+                pending_conflict.append(dict(it, action="pending_delete",
+                    reason="远程同名但本地无元数据",
+                    remote=max(candidates, key=lambda r: r["size"])))
                 continue
             remote_best = max(candidates, key=lambda r: r["size"])
             if it["size"] > remote_best["size"]:
@@ -757,32 +767,88 @@ class API:
                 continue
             same = [r for r in candidates if r["size"] == it["size"]]
             if same:
-                delete.append(dict(it, action="delete_local",
-                                   reason="远程同名同大小", remote=same[0]))
+                pending_conflict.append(dict(it, action="pending_delete",
+                    reason="远程同名同大小", remote=same[0]))
                 continue
-            delete.append(dict(it, action="delete_local",
-                               reason="远程同名且本地不大于远程",
-                               remote=remote_best))
+            pending_conflict.append(dict(it, action="pending_delete",
+                reason="远程同名且本地不大于远程", remote=remote_best))
+
+        def conflict_base_name(nm):
+            m = suffix_re.search(nm)
+            return suffix_re.sub(m.group(2), nm) if m else nm
+
+        conflict_groups = {}
+        for it in (larger + pending_conflict):
+            key = conflict_base_name(it["name"])
+            g = conflict_groups.setdefault(key, {
+                "name": key, "reason": "上传冲突组", "files": [],
+                "local": [], "remote": [],
+            })
+
+            local_file = dict(it)
+            local_file.update({
+                "side": "local",
+                "src_dir": local_dir,
+                "rel": it.get("rel") or it["name"],
+                "title": it.get("title") or "",
+                "renameable": bool(it.get("renameable")),
+            })
+            g["files"].append(local_file)
+            g["local"].append(local_file)
+
+            remote = it.get("remote") or {}
+            if remote:
+                remote_name = remote.get("name") or it["name"]
+                remote_file = {
+                    "side": "remote",
+                    "src_dir": remote.get("root") or compare_root,
+                    "src": remote.get("root") or compare_root,
+                    "rel": remote.get("path") or remote_name,
+                    "name": remote_name,
+                    "size": int(remote.get("size") or 0),
+                    "title": "远程冲突文件",
+                    "reason": remote.get("reason") or "远程已存在",
+                    "renameable": False,
+                    "path": src_layer.join(remote.get("root") or compare_root,
+                                           remote.get("path") or remote_name),
+                }
+                dedup_key = (remote_file["src_dir"], remote_file["rel"], remote_file["size"])
+                if dedup_key not in {(_f.get("src_dir"), _f.get("rel"), _f.get("size"))
+                                     for _f in g["files"] if _f.get("side") == "remote"}:
+                    g["files"].append(remote_file)
+                    g["remote"].append(remote_file)
+
+            if it.get("action") == "pending_replace_larger":
+                g.setdefault("larger", []).append(local_file)
+            else:
+                g.setdefault("conflict", []).append(local_file)
+        conflict_groups = list(conflict_groups.values())
 
         plan_id = f"upload_plan_{int(time.time() * 1000)}"
         UPLOAD_PLANS[plan_id] = {
             "local_dir": local_dir, "recursive": bool(recursive),
             "target_root": target_root, "compare_root": compare_root,
             "upload": upload, "delete": delete, "no_meta": no_meta,
-            "larger": larger,
+            "larger": larger, "pending_conflict": pending_conflict,
+            "conflict_groups": conflict_groups,
         }
         write_op_log("上传比对", {"plan_id": plan_id,
                               "local_count": len(items),
                               "upload": len(upload), "delete": len(delete),
-                              "no_meta": len(no_meta), "larger": len(larger)})
+                              "no_meta": len(no_meta), "larger": len(larger),
+                              "pending_conflict": len(pending_conflict),
+                              "conflict_groups": len(conflict_groups)})
         return {"plan_id": plan_id, "local_count": len(items),
                 "remote_count": len(remote),
                 "renamed_count": len(renamed),
                 "upload_count": len(upload), "delete_count": len(delete),
                 "no_meta_count": len(no_meta),
                 "larger_count": len(larger),
+                "pending_conflict_count": len(pending_conflict),
+                "conflict_group_count": len(conflict_groups),
                 "upload": upload, "delete": delete, "no_meta": no_meta,
-                "larger": larger}
+                "larger": larger, "pending_conflict": pending_conflict,
+                "conflict_groups": conflict_groups}
 
     @staticmethod
     def upload_start(plan_id, upload_items=None):
@@ -886,6 +952,23 @@ class API:
                         for si, path in enumerate(scan_targets, 1):
                             name = os.path.basename(path)
                             progress("扫描元数据", si, len(scan_targets), name)
+                            # 本地文件就在手边, 顺手保证缩略图存在。
+                            # reader.get_thumb 按文件名命中; 已有则直接返回,
+                            # 没有才从本地 zip 第一张图生成, 不覆盖旧图。
+                            try:
+                                size = int(os.path.getsize(path) or 0)
+                            except OSError:
+                                size = 0
+                            if reader.thumb_missing(name, size):
+                                try:
+                                    got = reader.get_thumb(
+                                        name, size,
+                                        source=src_layer.get_source(os.path.dirname(path)),
+                                        root=os.path.dirname(path))
+                                    log(f"  · {name}: 缩略图已生成" if got
+                                        else f"  · {name}: 缩略图生成失败, 不影响上传")
+                                except Exception as ex:
+                                    log(f"  · {name}: 缩略图生成失败, 不影响上传: {ex}")
                             if name in existing:
                                 log(f"  · {name}: 数据库已有记录, 跳过解析")
                                 continue
@@ -1053,6 +1136,20 @@ class API:
                     LAST_SCAN["at"] = time.strftime("%Y-%m-%d %H:%M:%S")
                     for d in dirs:
                         refresh_reader_snapshot(d)
+                    dup_candidates = stats.get("duplicate_candidates") or []
+                    if dup_candidates:
+                        local_files = []
+                        for group in dup_candidates:
+                            for f in group.get("files") or []:
+                                if f.get("src") is None and f.get("path"):
+                                    local_files.append((f.get("path"), int(f.get("size") or 0)))
+                        for path, size in local_files:
+                            try:
+                                reader.get_thumb(os.path.basename(path), size,
+                                                 source=src_layer.get_source(os.path.dirname(path)),
+                                                 root=os.path.dirname(path))
+                            except Exception:
+                                pass
             except Exception as ex:
                 w["stats"] = {"error": str(ex)}
             finally:
@@ -1419,7 +1516,7 @@ class API:
             return {"values": []}
 
     @staticmethod
-    def reader_thumb(name, size, src_dir):
+    def reader_thumb(name, size, src_dir, nocache=False):
         if not src_dir:
             write_api_log("READER_THUMB_SKIP", {"reason": "没有 src_dir", "name": name})
             return None
@@ -1441,7 +1538,26 @@ class API:
             write_api_log("READER_THUMB_SOURCE_ERROR", {"name": name, "error": str(ex)})
             return None
         started=time.time()
-        got=reader.get_thumb(name, size, source=source, root=src_dir)
+        if nocache and not src_layer.is_remote(src_dir):
+            # 本地冲突对比专用: 直接打开真实本地 zip 取第一张图,
+            # 绕开按文件名共享的 thumbs.db, 否则同名文件会显示同一张。
+            local_path = os.path.join(src_dir, name)
+            if not os.path.isfile(local_path):
+                write_api_log("READER_THUMB_LOCAL_MISS", {"name": name, "path": local_path})
+                return None
+            got = None
+            try:
+                pages = reader._list_pages_fp(local_path)
+                if pages:
+                    page = reader.get_page(local_path, pages[0])
+                    if page:
+                        thumb = reader._thumb_from(page[0])
+                        got = (thumb, "image/jpeg")
+            except Exception as ex:
+                write_api_log("READER_THUMB_LOCAL_ERROR", {"name": name, "error": str(ex)})
+                got = None
+        else:
+            got=reader.get_thumb(name, size, source=source, root=src_dir)
         write_api_log("READER_THUMB_RESULT", {"name": name, "ok": bool(got),
                                               "mime": got[1] if got else None,
                                               "elapsed": round(time.time()-started, 3)})
@@ -2462,11 +2578,51 @@ body.rd-open .nav{display:none}
   </div>
   <div class="card">
     <div class="row" style="justify-content:space-between">
-      <b>本地更大, 待确认替换远程 <span id="up-larger-count" style="color:#e65100"></span></b>
-      <button class="outline" onclick="upLargerAll()" style="background:#e65100;color:#fff;border-color:#e65100">全部加入待上传</button>
+      <b onclick="upToggleSection('conflict')" style="cursor:pointer">
+        <span id="up-conflict-toggle">▶</span> 冲突文件组 <span id="up-conflict-count" style="color:#e65100"></span>
+      </b>
+      <span>
+        <button class="outline" onclick="upConflictAddAll('conflict')" style="padding:2px 6px;font-size:12px;background:#388e3c;color:#fff;border-color:#388e3c">全加</button>
+        <button class="outline" onclick="upConflictRenameAll('conflict')" style="padding:2px 6px;font-size:12px;background:#1976d2;color:#fff;border-color:#1976d2">改名加</button>
+        <button class="outline" onclick="upConflictDeleteAll('conflict')" style="padding:2px 6px;font-size:12px;background:#c62828;color:#fff;border-color:#c62828">全不加</button>
+      </span>
     </div>
-    <div id="up-larger-list" style="font-size:12px;line-height:1.6"></div>
-    <div id="up-larger-pager" style="font-size:12px;color:#666;text-align:center;margin-top:6px"></div>
+    <div id="up-conflict-body" style="display:none">
+      <div class="row" style="margin:6px 0">
+        <input type="text" id="up-conflict-filter" placeholder="按标题或文件名筛选" oninput="upRenderConflictGroups('conflict')">
+        <button class="outline" onclick="upRenderConflictGroups('conflict')">筛选</button>
+      </div>
+      <div id="up-conflict-list" style="font-size:12px;line-height:1.6"></div>
+      <div class="row" style="justify-content:space-between;margin-top:6px">
+        <button class="outline" onclick="upConflictTurn(-1,'conflict')">上一页</button>
+        <span id="up-conflict-pager" style="font-size:12px;color:#666"></span>
+        <button class="outline" onclick="upConflictTurn(1,'conflict')">下一页</button>
+      </div>
+    </div>
+  </div>
+  <div class="card">
+    <div class="row" style="justify-content:space-between">
+      <b onclick="upToggleSection('larger')" style="cursor:pointer">
+        <span id="up-larger-toggle">▶</span> 本地更大 <span id="up-larger-group-count" style="color:#e65100"></span>
+      </b>
+      <span>
+        <button class="outline" onclick="upConflictAddAll('larger')" style="padding:2px 6px;font-size:12px;background:#388e3c;color:#fff;border-color:#388e3c">全加</button>
+        <button class="outline" onclick="upConflictRenameAll('larger')" style="padding:2px 6px;font-size:12px;background:#1976d2;color:#fff;border-color:#1976d2">改名加</button>
+        <button class="outline" onclick="upConflictDeleteAll('larger')" style="padding:2px 6px;font-size:12px;background:#c62828;color:#fff;border-color:#c62828">全不加</button>
+      </span>
+    </div>
+    <div id="up-larger-body" style="display:none">
+      <div class="row" style="margin:6px 0">
+        <input type="text" id="up-larger-filter" placeholder="按标题或文件名筛选" oninput="upRenderConflictGroups('larger')">
+        <button class="outline" onclick="upRenderConflictGroups('larger')">筛选</button>
+      </div>
+      <div id="up-larger-group-list" style="font-size:12px;line-height:1.6"></div>
+      <div class="row" style="justify-content:space-between;margin-top:6px">
+        <button class="outline" onclick="upConflictTurn(-1,'larger')">上一页</button>
+        <span id="up-larger-group-pager" style="font-size:12px;color:#666"></span>
+        <button class="outline" onclick="upConflictTurn(1,'larger')">下一页</button>
+      </div>
+    </div>
   </div>
   <div class="card">
     <div class="row" style="justify-content:space-between">
@@ -2649,7 +2805,8 @@ function confirmDeleteDups(){
     });
 }
 let upPlanId=null, upUploadId=null, upPollTimer=null, upDeletePaths=[];
-let upUploadItems=[], upDeleteItems=[], upNoMetaItems=[], upLargerItems=[], upNoMetaLimit=10, upLargerLimit=10;
+let upUploadItems=[], upDeleteItems=[], upNoMetaItems=[], upLargerItems=[], upConflictGroups=[], upNoMetaLimit=10, upLargerLimit=10, upConflictPage=0, upLargerPage=0;
+const UP_CONFLICT_PAGE_SIZE=20;
 let upGroupLimits={upload:{},delete:{}};
 const UP_HIST_KEYS={local:'manga_upload_local_hist',target:'manga_upload_target_hist',compare:'manga_upload_compare_hist'};
 function upV(id){const e=document.getElementById(id);return e?e.value.trim():''}
@@ -2740,6 +2897,190 @@ function upNoMetaAll(){
   upNoMetaItems=[];
   upRenderNoMeta();upRenderList('upload');
 }
+function src_layer_is_remote(srcDir){return /^[^/\\]+:/.test(String(srcDir||''))}
+function upGroupThumbUrl(x){
+  const srcDir=x.src_dir||x.src||upV('up-local');
+  const remote=src_layer_is_remote(srcDir);
+  const params={name:x.rel||x.name||'',size:x.size||0,src_dir:srcDir};
+  if(!remote)params.nocache=1;
+  return 'http://'+location.hostname+':'+THUMB_PORT+'/api/reader/thumb?'+new URLSearchParams(params);
+}
+function upConflictGroupsData(type){
+  const groups=(upConflictGroups||[]).slice();
+  if(type==='larger')return groups.filter(g=>((g.larger||[]).length)>0);
+  if(type==='conflict')return groups.filter(g=>((g.larger||[]).length)===0);
+  return groups;
+}
+function upToggleSection(type){
+  const body=document.getElementById(type==='larger'?'up-larger-body':'up-conflict-body');
+  const toggle=document.getElementById(type==='larger'?'up-larger-toggle':'up-conflict-toggle');
+  if(!body)return;
+  const show=body.style.display==='none';
+  body.style.display=show?'block':'none';
+  if(toggle)toggle.textContent=show?'▼':'▶';
+  if(show)upRenderConflictGroups(type);
+}
+function upFilteredConflictGroups(type){
+  const groups=upConflictGroupsData(type);
+  const filterId=type==='larger'?'up-larger-filter':'up-conflict-filter';
+  const q=(document.getElementById(filterId)?.value||'').trim().toLowerCase();
+  if(!q)return groups;
+  return groups.filter(g=>
+    (g.name||'').toLowerCase().includes(q)||
+    (g.files||[]).some(f=>(f.name||'').toLowerCase().includes(q)||
+      (f.title||'').toLowerCase().includes(q)));
+}
+function upRenderConflictGroups(type){
+  const all=upFilteredConflictGroups(type);
+  const isLarger=type==='larger';
+  const pageVar=isLarger?'upLargerPage':'upConflictPage';
+  const pages=Math.max(1,Math.ceil(all.length/UP_CONFLICT_PAGE_SIZE));
+  let page=isLarger?upLargerPage:upConflictPage;
+  page=Math.min(Math.max(0,page),pages-1);
+  if(isLarger)upLargerPage=page;else upConflictPage=page;
+  const box=document.getElementById(isLarger?'up-larger-group-list':'up-conflict-list');
+  const pager=document.getElementById(isLarger?'up-larger-group-pager':'up-conflict-pager');
+  const count=document.getElementById(isLarger?'up-larger-group-count':'up-conflict-count');
+  if(count)count.textContent='('+all.length+')';
+  const shown=all.slice(page*UP_CONFLICT_PAGE_SIZE,(page+1)*UP_CONFLICT_PAGE_SIZE);
+  box.innerHTML=shown.map((g,gi)=>{
+    const idx=(upConflictGroups||[]).indexOf(g);
+    const renameable=(g.files||[]).filter(f=>f.renameable||/\(\d{1,2}\)(\.[^.]+)?$/.test(f.name||''));
+    return '<div style="border:1px solid #ddd;border-radius:8px;padding:8px;margin-bottom:8px">'+
+      '<div style="font-weight:bold;margin-bottom:6px">'+esc(g.name)+' ('+(g.files||[]).length+')</div>'+
+      '<div style="font-size:11px;color:#666;margin-bottom:4px">本地 '+(g.local||[]).length+' 个, 远程 '+(g.remote||[]).length+' 个</div>'+
+      '<div style="display:flex;gap:8px;flex-wrap:wrap">'+
+      (g.files||[]).map(f=>'<div style="width:86px;text-align:center">'+
+        '<img src="'+esc(upGroupThumbUrl(f))+'" style="width:86px;height:114px;object-fit:cover;background:#eee" onerror="this.style.opacity=\'0.25\'">'+
+        '<div style="font-size:10px;color:#666">'+fmtSize(f.size)+'</div>'+
+        (!isLarger?'<div style="font-size:10px;color:#c62828;line-height:1.2">'+esc((f.side==='remote'?'远程: ':'本地: ')+(f.reason||''))+'</div>':'')+
+        '</div>').join('')+
+      '</div>'+
+      '<div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap">'+
+      '<button class="outline" style="padding:2px 6px;font-size:12px;background:#388e3c;color:#fff;border-color:#388e3c" onclick="upConflictAddGroup('+idx+','+(isLarger?"'larger'":"'conflict'")+')">加入</button>'+
+      '<button class="outline" style="padding:2px 6px;font-size:12px;background:#1976d2;color:#fff;border-color:#1976d2" onclick="upConflictRenameGroup('+idx+','+(isLarger?"'larger'":"'conflict'")+')">改名加</button>'+
+      '</div>'+
+      '</div>';
+  }).join('')||'无';
+  if(pager)pager.textContent=all.length?'第 '+(page+1)+' / '+pages+' 页, 共 '+all.length+' 组':'';
+}
+function upConflictTurn(d,type){
+  const all=upFilteredConflictGroups(type);
+  const pages=Math.max(1,Math.ceil(all.length/UP_CONFLICT_PAGE_SIZE));
+  if(type==='larger')upLargerPage=Math.max(0,Math.min(pages-1,upLargerPage+d));
+  else upConflictPage=Math.max(0,Math.min(pages-1,upConflictPage+d));
+  upRenderConflictGroups(type);
+}
+function upConflictFilesToUpload(g){
+  const files=(g.local&&g.local.length?g.local:(g.files||[]).filter(f=>f.side!=='remote'));
+  return files.filter(f=>f.path).map(f=>{
+    const item=Object.assign({},f);
+    if(item.action==='pending_replace_larger'){
+      item.action='replace_remote';item.reason='本地更大, 确认替换远程';
+    }else if(item.action==='pending_delete'){
+      item.action='replace_remote';item.reason='冲突文件确认替换远程';
+    }else if(!item.action||item.action.startsWith('pending')){
+      item.action='upload';item.reason='冲突文件确认上传';
+    }
+    return item;
+  });
+}
+function upConflictAddGroup(idx,type){
+  const g=(upConflictGroups||[])[idx];if(!g)return;
+  const items=upConflictFilesToUpload(g);
+  if(!items.length){alert('这组没有可上传的本地文件');return}
+  if(!confirm('确认把这组 '+items.length+' 个本地文件加入待上传？'))return;
+  upUploadItems.push(...items);
+  upConflictGroups.splice(idx,1);
+  upRenderConflictGroups(type);upRenderList('upload');
+}
+function upConflictAddAll(type){
+  const groups=upFilteredConflictGroups(type).slice();
+  if(!groups.length){alert('没有筛选出的冲突组');return}
+  const items=[];
+  groups.forEach(g=>items.push(...upConflictFilesToUpload(g)));
+  if(!items.length){alert('筛选结果里没有可上传的本地文件');return}
+  if(!confirm('确认把筛选出的 '+items.length+' 个本地文件加入待上传？'))return;
+  upUploadItems.push(...items);
+  const names=new Set(groups.map(g=>g.name));
+  upConflictGroups=upConflictGroups.filter(g=>!names.has(g.name));
+  upRenderConflictGroups(type);upRenderList('upload');
+}
+function upConflictDeleteAll(type){
+  const groups=upFilteredConflictGroups(type).slice();
+  if(!groups.length){alert('没有筛选出的冲突组');return}
+  const seen=new Set(), items=[];
+  groups.forEach(g=>(g.local||[]).forEach(f=>{
+    if(!f.path||seen.has(f.path))return;
+    seen.add(f.path);
+    items.push({path:f.path,name:f.name,size:f.size,
+      action:'delete_local',reason:'冲突文件, 不加入上传',
+      remote:(g.remote||[])[0]||null});
+  }));
+  if(!items.length){alert('筛选结果里没有本地文件');return}
+  if(!confirm('确认把筛选出的 '+items.length+' 个本地文件加入待删除列表？'))return;
+  upDeleteItems=upDeleteItems.concat(items);
+  const names=new Set(groups.map(g=>g.name));
+  upConflictGroups=upConflictGroups.filter(g=>!names.has(g.name));
+  upRenderConflictGroups(type);upRenderList('delete');
+}
+function upConflictRenameGroup(idx,type){
+  const g=(upConflictGroups||[])[idx];if(!g)return;
+  const paths=(g.local||[]).filter(f=>f.path).map(f=>f.path);
+  if(!paths.length){alert('这组没有可重命名的本地文件');return}
+  const remoteNames=(g.remote||[]).map(f=>f.name).filter(Boolean);
+  if(!confirm('确认给这 '+paths.length+' 个本地文件加序号并加入待上传？'))return;
+  fetch('/api/upload/rename-conflict',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({paths:paths,remote_names:remoteNames})}).then(r=>r.json()).then(d=>{
+      if(d.error){alert(d.error);return}
+      const renames=new Map((d.old_names||[]).map((o,i)=>[o,(d.new_names||[])[i]]));
+      const renamedFiles=[];
+      (g.local||[]).forEach(f=>{
+        const nn=renames.get(f.name);
+        if(nn){
+          const item=Object.assign({},f);
+          item.action='upload';item.reason='改名后新文件上传';item.name=nn;
+          if(item.rel){const parts=item.rel.split('/');parts[parts.length-1]=nn;item.rel=parts.join('/')}
+          renamedFiles.push(item);
+        }
+      });
+      upUploadItems.push(...renamedFiles);
+      upConflictGroups.splice(idx,1);
+      upRenderConflictGroups(type);upRenderList('upload');
+      alert('完成: 成功 '+(d.ok||0)+' 失败 '+(d.fail||0));
+    });
+}
+function upConflictRenameAll(type){
+  const groups=upFilteredConflictGroups(type).slice();
+  if(!groups.length){alert('没有筛选出的冲突组');return}
+  if(!confirm('确认给筛选出的 '+groups.length+' 组本地文件加序号并加入待上传？'))return;
+  const paths=[], remoteNames=[];
+  groups.forEach(g=>{
+    (g.local||[]).forEach(f=>{if(f.path)paths.push(f.path)});
+    (g.remote||[]).forEach(f=>{if(f.name)remoteNames.push(f.name)});
+  });
+  if(!paths.length){alert('筛选结果里没有可重命名文件');return}
+  fetch('/api/upload/rename-conflict',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({paths:paths,remote_names:remoteNames})}).then(r=>r.json()).then(d=>{
+      if(d.error){alert(d.error);return}
+      const renames=new Map((d.old_names||[]).map((o,i)=>[o,(d.new_names||[])[i]]));
+      const renamedFiles=[];
+      const renamedGroups=new Set(groups.map(g=>g.name));
+      groups.forEach(g=>(g.local||[]).forEach(f=>{
+        const nn=renames.get(f.name);
+        if(nn){
+          const item=Object.assign({},f);
+          item.action='upload';item.reason='改名后新文件上传';item.name=nn;
+          if(item.rel){const parts=item.rel.split('/');parts[parts.length-1]=nn;item.rel=parts.join('/')}
+          renamedFiles.push(item);
+        }
+      }));
+      upUploadItems.push(...renamedFiles);
+      upConflictGroups=upConflictGroups.filter(g=>!renamedGroups.has(g.name));
+      upRenderConflictGroups(type);upRenderList('upload');
+      alert('完成: 成功 '+(d.ok||0)+' 失败 '+(d.fail||0));
+    });
+}
 function upRenderLarger(){
   const items=upLargerItems;
   const box=document.getElementById('up-larger-list');
@@ -2808,15 +3149,15 @@ function upPrepare(){
       if(d.error){alert(d.error);document.getElementById('up-summary').textContent=d.error;return}
       if(d.remote_count===0 && !confirm('警告: 比对范围内一个远程文件都没读到(remote_count=0)。\n请确认远程路径填对了。仍要继续吗？'))return;
       upPlanId=d.plan_id;upUploadId=null;
-      upUploadItems=d.upload||[];upDeleteItems=d.delete||[];upNoMetaItems=d.no_meta||[];upLargerItems=d.larger||[];
-      upGroupLimits={upload:{},delete:{}};upNoMetaLimit=10;upLargerLimit=10;
+      upUploadItems=d.upload||[];upDeleteItems=d.delete||[];upNoMetaItems=d.no_meta||[];upLargerItems=d.larger||[];upConflictGroups=d.conflict_groups||[];
+      upGroupLimits={upload:{},delete:{}};upNoMetaLimit=10;upLargerLimit=10;upConflictPage=0;upLargerPage=0;
       upHistPush('local',body.local_dir);upHistPush('target',body.target_root);
       upHistPush('compare',body.compare_root);
       document.getElementById('up-summary').textContent=
         '本地 '+d.local_count+' 个, 已重命名 '+(d.renamed_count||0)+' 个, '+
         '无元数据 '+d.no_meta_count+' 个, 本地更大 '+d.larger_count+' 个, '+
         '待上传 '+d.upload_count+' 个, 待删除 '+d.delete_count+' 个';
-      upRenderNoMeta();upRenderLarger();upRenderList('upload');upRenderList('delete');
+      upRenderNoMeta();upRenderConflictGroups('larger');upRenderConflictGroups('conflict');upRenderList('upload');upRenderList('delete');
       document.getElementById('up-log').innerHTML='';
     });
 }
@@ -2832,6 +3173,21 @@ function upStart(){
       document.getElementById('up-summary').textContent='上传中...';
       upPoll();
     });
+}
+function upConflictRemainingLocalItems(){
+  const uploaded=new Set((upUploadItems||[]).map(x=>x.path).filter(Boolean));
+  const seen=new Set(), out=[];
+  (upConflictGroups||[]).forEach(g=>(g.local||[]).forEach(f=>{
+    if(!f.path||uploaded.has(f.path)||seen.has(f.path))return;
+    seen.add(f.path);
+    out.push({
+      path:f.path, name:f.name, size:f.size,
+      action:'delete_local',
+      reason:'上传完成: 未处理的冲突本地文件',
+      remote:(g.remote||[])[0]||f.remote||null
+    });
+  }));
+  return out;
 }
 function upPoll(){
   if(!upUploadId)return;
@@ -2854,6 +3210,13 @@ function upPoll(){
       '上传完成: 成功 '+(r.ok||0)+' 失败 '+(r.fail||0);
     document.getElementById('up-progress-text').textContent='完成';
     if(r.delete&&r.delete.length)showUpDeleteModal(r.delete);
+    const remaining=upConflictRemainingLocalItems();
+    if(remaining.length){
+      upDeleteItems=upDeleteItems.concat(remaining);
+      upConflictGroups=[];
+      upRenderConflictGroups('larger');upRenderConflictGroups('conflict');upRenderList('delete');
+      showUpDeleteModal(remaining);
+    }
   });
 }
 function showUpDeleteModal(list){
@@ -4494,7 +4857,8 @@ class Handler(BaseHTTPRequestHandler):
             name = qs.get("name", [""])[0]
             src_dir = qs.get("src_dir", [""])[0]
             size = qs.get("size", ["0"])[0]
-            got = THUMB_POOL.submit(API.reader_thumb, name, size, src_dir).result(timeout=40)
+            nocache = qs.get("nocache", ["0"])[0] in ("1", "true", "True")
+            got = THUMB_POOL.submit(API.reader_thumb, name, size, src_dir, nocache).result(timeout=40)
             if not got:
                 self.send_error(404)
                 return
@@ -4585,6 +4949,17 @@ class Handler(BaseHTTPRequestHandler):
             write_op_log("确认删除上传重复文件", {"ok": ok, "fail": fail,
                                           "paths": paths})
             self._json({"ok": ok, "fail": fail, "results": results})
+            return
+        if path == "/api/upload/rename-conflict":
+            paths = body.get("paths", [])
+            remote_names = body.get("remote_names", [])
+            if not isinstance(paths, list) or not paths:
+                self._json({"error": "没有要重命名的文件"})
+                return
+            write_op_log("上传冲突文件加序号", {"paths": paths,
+                                       "remote_names": remote_names})
+            result = rename_local_conflict_files(paths, remote_names)
+            self._json(result)
             return
         if path == "/api/duplicates/rename-keep":
             paths = body.get("paths", [])
