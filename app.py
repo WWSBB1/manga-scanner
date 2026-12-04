@@ -2390,9 +2390,9 @@ body.rd-open .nav{display:none}
 <nav class="nav">
   <a onclick="showPage('read')" id="nav-read"><span class="icon">📖</span>阅读</a>
   <a onclick="showPage('scan')" id="nav-scan"><span class="icon">📦</span>扫描</a>
-  <a onclick="showPage('browse')" id="nav-browse"><span class="icon">🔍</span>浏览</a>
-  <a onclick="showPage('classify')" id="nav-classify"><span class="icon">📂</span>分类</a>
-  <a onclick="showPage('stats')" id="nav-stats"><span class="icon">📊</span>统计</a>
+  <a onclick="showPage('browse')" id="nav-browse" style="display:none"><span class="icon">🔍</span>浏览</a>
+  <a onclick="showPage('classify')" id="nav-classify" style="display:none"><span class="icon">📂</span>分类</a>
+  <a onclick="showPage('stats')" id="nav-stats" style="display:none"><span class="icon">📊</span>统计</a>
   <a onclick="showPage('upload')" id="nav-upload"><span class="icon">⬆️</span>上传</a>
 </nav>
 
