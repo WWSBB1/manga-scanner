@@ -461,6 +461,153 @@ def refresh_reader_snapshot(src_dir):
                 pass
 
 
+def rename_duplicate_group(paths):
+    """保留重复文件: 去掉末尾括号, 只留数字。同步文件名/库/目录缓存。"""
+    suffix_re = re.compile(r"(\s*\(\d{1,2}\))+(\.[^.]+)$")
+    done, failed, old_names, new_names = [], [], [], []
+    root_names = {}
+    for path in paths or []:
+        path = str(path or "").strip()
+        if not path or src_layer.is_remote(path):
+            failed.append((path, "只支持本地文件"))
+            continue
+        if not os.path.isfile(path):
+            failed.append((path, "文件不存在"))
+            continue
+        old = os.path.basename(path)
+        m = suffix_re.search(old)
+        if not m:
+            failed.append((path, "文件名没有序号括号"))
+            continue
+        digits = "".join(re.findall(r"\((\d{1,2})\)", m.group(1)))
+        new = suffix_re.sub(digits + m.group(2), old)
+        new_path = os.path.join(os.path.dirname(path), new)
+        if os.path.exists(new_path):
+            failed.append((path, f"目标已存在: {new}"))
+            continue
+        try:
+            os.rename(path, new_path)
+            done.append(new_path)
+            old_names.append(old)
+            new_names.append(new)
+            root_names.setdefault(os.path.dirname(os.path.abspath(path)), []).append((old, new))
+        except OSError as ex:
+            failed.append((path, str(ex)[:200]))
+    if done:
+        conn = sqlite3.connect(DB_PATH)
+        try:
+            for old, new in zip(old_names, new_names):
+                row = conn.execute("SELECT id FROM archives WHERE name=?", (old,)).fetchone()
+                if row:
+                    conn.execute("UPDATE archives SET name=? WHERE id=?", (new, row[0]))
+                else:
+                    row = conn.execute("SELECT id FROM archives WHERE name=?", (new,)).fetchone()
+                    if not row:
+                        conn.execute("INSERT INTO archives(name,has_meta,error) VALUES(?,0,NULL)", (new,))
+            for root, pairs in root_names.items():
+                row = conn.execute("SELECT files_json FROM dir_listing WHERE root=?", (root,)).fetchone()
+                if not row or not row[0]:
+                    continue
+                listing = json.loads(row[0] or "[]")
+                rename_map = dict(pairs)
+                changed = False
+                for item in listing:
+                    nm = str(item.get("name") or "")
+                    if nm in rename_map:
+                        item["name"] = rename_map[nm]
+                        changed = True
+                if changed:
+                    conn.execute("""INSERT INTO dir_listing (root,files_json,updated_at)
+                        VALUES (?,?,?) ON CONFLICT(root) DO UPDATE SET
+                        files_json=excluded.files_json, updated_at=excluded.updated_at""",
+                        (root, json.dumps(listing, ensure_ascii=False), time.time()))
+            conn.commit()
+        finally:
+            conn.close()
+        for root in root_names:
+            refresh_reader_snapshot(root)
+    return {"ok": len(done), "fail": len(failed), "done": done,
+            "failed": failed, "old_names": old_names, "new_names": new_names}
+
+
+def rename_local_conflict_files(paths, remote_names=None, compare_root=None):
+    """上传冲突专用: 给本地文件加空格序号, 避开本地/远程/本组名字。
+
+    xxx.zip -> xxx 1.zip / xxx 2.zip ...
+    """
+    used_remote = {str(x or "") for x in (remote_names or [])}
+    done, failed, old_names, new_names = [], [], [], []
+    root_names = {}
+    for path in paths or []:
+        path = str(path or "").strip()
+        if not path or src_layer.is_remote(path):
+            failed.append((path, "只支持本地文件"))
+            continue
+        if not os.path.isfile(path):
+            failed.append((path, "文件不存在"))
+            continue
+        old = os.path.basename(path)
+        stem, ext = os.path.splitext(old)
+        # 已有 (1)/(2) 后缀的, 先按基础名处理, 避免出现 "xxx (1) 1.zip"
+        stem = re.sub(r"\s*\(\d{1,2}\)(\s*\(\d{1,2}\))*$", "", stem).strip()
+        chosen = None
+        for n in range(1, 10000):
+            candidate = f"{stem} {n}{ext}"
+            candidate_path = os.path.join(os.path.dirname(path), candidate)
+            if os.path.exists(candidate_path):
+                continue
+            if candidate in used_remote:
+                continue
+            if any(candidate == x for x in new_names):
+                continue
+            chosen = candidate
+            break
+        if not chosen:
+            failed.append((path, "找不到可用序号名"))
+            continue
+        new_path = os.path.join(os.path.dirname(path), chosen)
+        try:
+            os.rename(path, new_path)
+            done.append(new_path)
+            old_names.append(old)
+            new_names.append(chosen)
+            used_remote.add(chosen)
+            root_names.setdefault(os.path.dirname(os.path.abspath(path)), []).append((old, chosen))
+        except OSError as ex:
+            failed.append((path, str(ex)[:200]))
+    if done:
+        conn = sqlite3.connect(DB_PATH)
+        try:
+            for old, new in zip(old_names, new_names):
+                row = conn.execute("SELECT id FROM archives WHERE name=?", (old,)).fetchone()
+                if row:
+                    conn.execute("UPDATE archives SET name=? WHERE id=?", (new, row[0]))
+            for root, pairs in root_names.items():
+                row = conn.execute("SELECT files_json FROM dir_listing WHERE root=?", (root,)).fetchone()
+                if not row or not row[0]:
+                    continue
+                listing = json.loads(row[0] or "[]")
+                rename_map = dict(pairs)
+                changed = False
+                for item in listing:
+                    nm = str(item.get("name") or "")
+                    if nm in rename_map:
+                        item["name"] = rename_map[nm]
+                        changed = True
+                if changed:
+                    conn.execute("""INSERT INTO dir_listing (root,files_json,updated_at)
+                        VALUES (?,?,?) ON CONFLICT(root) DO UPDATE SET
+                        files_json=excluded.files_json, updated_at=excluded.updated_at""",
+                        (root, json.dumps(listing, ensure_ascii=False), time.time()))
+            conn.commit()
+        finally:
+            conn.close()
+        for root in root_names:
+            refresh_reader_snapshot(root)
+    return {"ok": len(done), "fail": len(failed), "done": done,
+            "failed": failed, "old_names": old_names, "new_names": new_names}
+
+
 def remove_dir_listing_entry(full_path):
     """删除成功后, 同步从 dir_listing 清掉对应缓存项。"""
     try:
@@ -2379,6 +2526,11 @@ body.rd-open .nav{display:none}
       <button class="outline" onclick="closeDupModal()">关闭</button>
     </div>
     <div id="dup-list" style="font-size:12px;line-height:1.6"></div>
+    <div class="row" style="justify-content:space-between;margin-top:6px">
+      <button class="outline" id="dup-prev" onclick="dupTurn(-1)">上一页</button>
+      <span id="dup-pager" style="font-size:12px;color:#666"></span>
+      <button class="outline" id="dup-next" onclick="dupTurn(1)">下一页</button>
+    </div>
     <div class="row" style="justify-content:flex-end;margin-top:10px">
       <button class="outline" onclick="closeDupModal()">取消</button>
       <button onclick="confirmDeleteDups()" style="background:#c62828">删除后者</button>
@@ -2420,20 +2572,70 @@ function clientLog(stage,data){
   }catch(e){console.log('[CLIENT] 日志失败',stage,e)}
 }
 
-let dupCandidates=[];
+let dupCandidates=[], dupPage=0;
+const DUP_PAGE_SIZE=30;
 function closeDupModal(){document.getElementById('dup-modal').classList.remove('show')}
-function showDupModal(list){
-  dupCandidates=list||[];
-  if(!dupCandidates.length)return;
+function dupThumbUrl(f){
+  const isRemote=(f.src!==undefined&&f.src!==null);
+  const name=f.rel&&isRemote?f.rel:(f.name||'');
+  const size=f.size||0;
+  const srcDir=isRemote?f.src:(f.path?f.path.substring(0,f.path.lastIndexOf('/')):rdDir());
+  return 'http://'+location.hostname+':'+THUMB_PORT+'/api/reader/thumb?'+new URLSearchParams({
+    name:name,size:size,src_dir:srcDir});
+}
+function dupFileLabel(f){return f.rel||f.name||f.path}
+function renderDupList(){
   const box=document.getElementById('dup-list');
-  box.innerHTML=dupCandidates.map((g,i)=>
-    '<div style="margin-bottom:10px"><b>'+esc(g.name)+'</b> '+
-    (g.size?'<span style="color:#666">'+fmtSize(g.size)+'</span>':'')+
-    (g.reason==='suffix'?' <span style="color:#ff9800">[序号重复, 必须删除]</span>':'')+'<br>'+
-    '<span style="color:#388e3c">保留: '+esc(g.keep)+'</span><br>'+
-    g.delete.map(p=>'<span style="color:#c62828">删除: '+esc(p)+'</span>').join('<br>')+
-    '</div>').join('');
+  const groups=dupCandidates||[];
+  const pages=Math.max(1,Math.ceil(groups.length/DUP_PAGE_SIZE));
+  dupPage=Math.min(dupPage,pages-1);
+  const shown=groups.slice(dupPage*DUP_PAGE_SIZE,(dupPage+1)*DUP_PAGE_SIZE);
+  box.innerHTML=shown.map((g,gi)=>{
+    const idx=dupPage*DUP_PAGE_SIZE+gi;
+    const canRename=(g.reason==='suffix')&&(g.files||[]).some(f=>f.src===undefined||f.src===null);
+    return '<div style="border:1px solid #ddd;border-radius:8px;padding:8px;margin-bottom:10px">'+
+      '<div style="font-weight:bold;margin-bottom:6px">'+esc(g.name)+' '+
+      (g.size?'<span style="color:#666">'+fmtSize(g.size)+'</span>':'')+
+      (g.reason==='suffix'?' <span style="color:#ff9800">[序号重复]</span>':'')+'</div>'+
+      '<div style="display:flex;gap:8px;flex-wrap:wrap">'+
+      (g.files||[]).map(f=>'<div style="width:86px;text-align:center">'+
+        '<img src="'+esc(dupThumbUrl(f))+'" style="width:86px;height:114px;object-fit:cover;background:#eee" '+
+        'onerror="this.style.opacity=\'0.25\'">'+
+        '<div style="font-size:11px;word-break:break-all">'+esc(dupFileLabel(f))+'</div></div>').join('')+
+      '</div>'+
+      '<div style="margin-top:6px;color:#388e3c">保留: '+esc(g.keep||'')+'</div>'+
+      (canRename?'<button class="outline" style="margin-top:6px;background:#1976d2;color:#fff;border-color:#1976d2" '+
+        'onclick="dupRenameGroup('+idx+')">保留并去括号重命名</button>':'')+
+      '</div>';
+  }).join('')||'无';
+  const pager=document.getElementById('dup-pager');
+  if(pager)pager.textContent=groups.length?'第 '+(dupPage+1)+' / '+pages+' 页, 共 '+groups.length+' 组':'';
+  const prev=document.getElementById('dup-prev'), next=document.getElementById('dup-next');
+  if(prev)prev.disabled=dupPage<=0;
+  if(next)next.disabled=dupPage>=pages-1;
+}
+function showDupModal(list){
+  dupCandidates=list||[];dupPage=0;
+  if(!dupCandidates.length)return;
+  renderDupList();
   document.getElementById('dup-modal').classList.add('show');
+}
+function dupTurn(d){
+  const pages=Math.max(1,Math.ceil((dupCandidates||[]).length/DUP_PAGE_SIZE));
+  dupPage=Math.max(0,Math.min(pages-1,dupPage+d));renderDupList();
+}
+function dupRenameGroup(idx){
+  const g=dupCandidates[idx];if(!g)return;
+  const paths=(g.files||[]).filter(f=>(f.src===undefined||f.src===null) &&
+    (f.renameable || /\(\d{1,2}\)(\.[^.]+)?$/.test(f.name||''))).map(f=>f.path).filter(Boolean);
+  if(!paths.length){alert('这组没有可重命名的本地文件');return}
+  if(!confirm('确认保留这 '+paths.length+' 个文件, 并重命名为不带括号的序号名？'))return;
+  fetch('/api/duplicates/rename-keep',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({paths:paths})}).then(r=>r.json()).then(d=>{
+      if(d.error){alert(d.error);return}
+      dupCandidates.splice(idx,1);renderDupList();
+      alert('重命名完成: 成功 '+(d.ok||0)+' 失败 '+(d.fail||0));
+    });
 }
 function confirmDeleteDups(){
   const paths=[];dupCandidates.forEach(g=>paths.push(...g.delete));
@@ -4383,6 +4585,15 @@ class Handler(BaseHTTPRequestHandler):
             write_op_log("确认删除上传重复文件", {"ok": ok, "fail": fail,
                                           "paths": paths})
             self._json({"ok": ok, "fail": fail, "results": results})
+            return
+        if path == "/api/duplicates/rename-keep":
+            paths = body.get("paths", [])
+            if not isinstance(paths, list) or not paths:
+                self._json({"error": "没有要重命名的文件"})
+                return
+            write_op_log("保留重复文件并重命名", {"paths": paths})
+            result = rename_duplicate_group(paths)
+            self._json(result)
             return
         if path == "/api/duplicates/delete":
             paths = body.get("paths", [])
