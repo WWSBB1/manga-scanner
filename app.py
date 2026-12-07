@@ -20,6 +20,7 @@ import concurrent.futures
 import functools
 import gzip
 import hashlib
+import random
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from socketserver import ThreadingMixIn
 from urllib.parse import urlparse, parse_qs
@@ -1224,7 +1225,8 @@ class API:
 
     @staticmethod
     def reader_view(src_dir, conditions, join, subdirs, force, view, sort,
-                    order, page, expanded_labels=None, group_pages=None):
+                    order, page, expanded_labels=None, group_pages=None,
+                    seed=None):
         """阅读页统一视图接口: 后端筛选/排序/分组/分页。
 
         视图结果也缓存: 同条件/排序/视图只处理一次, 翻页只切片。
@@ -1236,10 +1238,20 @@ class API:
             if snap.get("error"):
                 return snap
 
+            sort_mode = sort or "date"
+            seed_key = str(seed or "") if sort_mode == "random" else ""
             view_key = json.dumps(
                 [src_dir.rstrip("/"), bool(subdirs), conditions or [], join,
-                 view, sort or "date", order or "desc"],
+                 view, sort_mode, order or "desc", seed_key],
                 ensure_ascii=False, sort_keys=True)
+            if sort_mode == "random":
+                with READER_VIEW_LOCK:
+                    for key in list(READER_VIEW_CACHE):
+                        try:
+                            if json.loads(key)[5] == "random" and key != view_key:
+                                READER_VIEW_CACHE.pop(key, None)
+                        except Exception:
+                            pass
             if force:
                 with READER_VIEW_LOCK:
                     READER_VIEW_CACHE.pop(view_key, None)
@@ -1254,7 +1266,11 @@ class API:
                     items = [it for it in items if (
                         all(_reader_match(it, c) for c in conds) if join == "and"
                         else any(_reader_match(it, c) for c in conds))]
-                _reader_sort_items(items, sort or "date", order or "desc")
+                if sort_mode == "random":
+                    try: random.Random(int(seed_key)).shuffle(items)
+                    except Exception: random.shuffle(items)
+                else:
+                    _reader_sort_items(items, sort_mode, order or "desc")
                 for idx, it in enumerate(items):
                     it["_idx"] = idx
                 prepared = {"items": items}
@@ -2048,6 +2064,29 @@ input[type=text]{width:100%}
 button{cursor:pointer;background:#1976d2;color:#fff;border:none;padding:8px 16px}
 button:disabled{opacity:.5}
 button.outline{background:#fff;color:#1976d2;border:1px solid #1976d2}
+.rd-pager{display:flex;align-items:center;justify-content:space-between;gap:6px;
+  flex-wrap:nowrap;width:100%;min-width:0;margin-top:8px}
+.rd-more{overflow:hidden;padding-bottom:2px}
+.rd-pager button{box-sizing:border-box;padding:4px 10px;font-size:12px;flex:0 0 auto}
+.rd-pager .pg-dots{display:flex;align-items:center;justify-content:space-between;
+  gap:4px;flex:1 1 auto;min-width:0;overflow:hidden}
+.rd-pager .pg-info{flex:1 1 auto;min-width:0;text-align:center;
+  font-size:12px;color:#666;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.rd-pager .pg-dot{box-sizing:border-box;flex:0 0 26px;width:26px;height:26px;
+  padding:0;border-radius:50%;background:#fff;
+  color:#1976d2;border:1px solid #1976d2;font-size:12px}
+.rd-pager .pg-dot.cur{background:#1976d2;color:#fff}
+.rd-pager .pg-ell{flex:0 0 18px;width:18px;text-align:center;color:#888;font-size:12px}
+.rd-pager .pg-pop{position:fixed;z-index:1001;width:132px;max-height:52vh;overflow-y:auto;
+  background:#fff;border:1px solid #ddd;border-radius:6px;padding:4px;
+  box-shadow:0 4px 14px rgba(0,0,0,.2)}
+.rd-pager .pg-pop div{padding:6px 8px;font-size:12px;text-align:center;
+  border-radius:4px;cursor:pointer;user-select:none}
+.rd-pager .pg-pop div.cur{background:#1976d2;color:#fff}
+.rd-pager-sub{font-size:11px;color:#666;display:flex;align-items:center;
+  justify-content:center;gap:3px;white-space:nowrap}
+.rd-pager-sub button{font-size:12px;padding:4px 10px}
+.rd-pager-sub .pg-jump{width:30px;padding:4px 0}
 .row{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-bottom:8px}
 .row>input,.row>select{flex:1;min-width:120px}
 table{width:100%;border-collapse:collapse;font-size:12px}
@@ -2193,6 +2232,14 @@ body.rd-open .nav{display:none}
 .rd-top button{padding:5px 10px;font-size:13px;background:#333;color:#fff;
   border-radius:5px;white-space:nowrap}
 .rd-top button.mode{background:#1565c0}
+.rd-top button.pageno{background:#222;color:#fff;font-variant-numeric:tabular-nums;
+  min-width:64px}
+.rd-page-jump{position:fixed;z-index:1001;width:132px;max-height:52vh;overflow-y:auto;
+  background:#222;border:1px solid #555;border-radius:6px;padding:4px;
+  box-shadow:0 4px 14px rgba(0,0,0,.55);display:none}
+.rd-page-jump div{padding:6px 8px;color:#fff;font-size:13px;text-align:center;
+  border-radius:4px;cursor:pointer;user-select:none}
+.rd-page-jump div.cur{background:#1565c0}
 .rd-stage{flex:1;min-height:0;overflow:hidden;display:flex;align-items:center;
   justify-content:center;-webkit-overflow-scrolling:touch;overscroll-behavior:contain}
 .rd-stage.scroll-mode{display:block;overflow-y:auto;overscroll-behavior:contain;
@@ -2265,11 +2312,14 @@ body.rd-open .nav{display:none}
         <option value="date">上传时间</option>
         <option value="name">名称</option>
         <option value="pages">页数</option>
+        <option value="random">随机</option>
       </select>
       <select id="rd-order" onchange="rdChangeSort()" style="padding:4px">
         <option value="desc">降序</option>
         <option value="asc">升序</option>
       </select>
+      <button type="button" class="outline" id="rd-shuffle-btn"
+              onclick="rdReshuffle()" style="display:none;padding:4px 8px;font-size:12px">换一批</button>
     </label>
     <span id="rd-count" style="font-size:12px;color:#666"></span>
   </div>
@@ -2306,7 +2356,7 @@ body.rd-open .nav{display:none}
   <div id="rd-conds"></div>
 </div>
 <div class="rd-grid" id="rd-grid"></div>
-<div id="rd-more" style="text-align:center;margin:10px 0"></div>
+<div id="rd-more" class="rd-more" style="text-align:center;margin:10px 0"></div>
 </div>
 
 <!-- ===== 扫描页 ===== -->
@@ -2709,9 +2759,10 @@ body.rd-open .nav{display:none}
   <div class="rd-top">
     <button onclick="rdClose()">← 返回</button>
     <span class="rd-title" id="rd-view-title"></span>
-    <span id="rd-page-no" style="font-size:12px"></span>
+    <button class="pageno" id="rd-page-no" onclick="rdOpenPageJump(event)">加载中…</button>
     <button class="mode" id="rd-mode-btn" onclick="rdCycleMode()">→→</button>
   </div>
+  <div class="rd-page-jump" id="rd-page-jump"></div>
   <div class="rd-stage" id="rd-stage"
        onclick="rdStageClick(event)"
        ontouchstart="rdTouchStart(event)"
@@ -3310,19 +3361,36 @@ const RD_FIELDS={tags:'标签',artist:'作者',group_name:'社团',parody:'原�
   character:'角色',category:'分类',language:'语言',title:'标题'};
 let rdFavs=JSON.parse(localStorage.getItem('manga_rd_favs')||'[]');
 let rdSel=[], rdItems=[], rdView=null, rdPageIdx=0, rdQuickTimer=null, rdHistoryPushed=false, rdDelTimer=null, rdManageFavs=false;
-let rdExpanded=new Set(), rdGroupPages={}, rdListPage=0, rdDirTotal=0, rdPageReq=0, rdLoaded=false, rdLoadedKey="";
+let rdExpanded=new Set(), rdGroupPages={}, rdListPage=0, rdDirTotal=0, rdPageReq=0, rdLoaded=false, rdLoadedKey="", rdPageBeforeFilter=null;
 let rdRenderMeta=null;
 let rdViewReq=0;
+let rdRandomSeed=String(Date.now());
 const RD_PAGE_SIZE=30;
 function rdSortMode(){const el=document.getElementById('rd-sort');
   const v=el?el.value:(localStorage.getItem('manga_rd_sort')||'date');
-  return ['name','date','pages'].includes(v)?v:'date'}
+  return ['name','date','pages','random'].includes(v)?v:'date'}
 function rdOrder(){const el=document.getElementById('rd-order');
   const v=el?el.value:(localStorage.getItem('manga_rd_order')||'desc');
   return v==='asc'?'asc':'desc'}
-function rdChangeSort(){localStorage.setItem('manga_rd_sort',rdSortMode());
+function rdSyncSortControls(){
+  const random=rdSortMode()==='random';
+  const order=document.getElementById('rd-order');
+  const btn=document.getElementById('rd-shuffle-btn');
+  if(order)order.style.display=random?'none':'';
+  if(btn)btn.style.display=random?'':'none';
+}
+function rdChangeSort(){
+  const mode=rdSortMode();
+  if(mode==='random')rdRandomSeed=String(Date.now());
+  localStorage.setItem('manga_rd_sort',mode);
   localStorage.setItem('manga_rd_order',rdOrder());
-  rdListPage=0;rdExpanded.clear();rdGroupPages={};rdLoad()}
+  rdSyncSortControls();
+  rdListPage=0;rdExpanded.clear();rdGroupPages={};rdLoad()
+}
+function rdReshuffle(){
+  rdRandomSeed=String(Date.now())+'-'+Math.floor(Math.random()*100000);
+  rdListPage=0;rdExpanded.clear();rdGroupPages={};rdLoad()
+}
 function rdItemCmp(a,b){const mode=rdSortMode(), sign=rdOrder()==='asc'?1:-1;
   const dateKey=it=>{const y=Number(it.year)||0,m=Number(it.month)||0,d=Number(it.day)||0;
     return y*10000+m*100+d};
@@ -3474,6 +3542,7 @@ function rdRestoreOpts(){
   set('rd-sort','manga_rd_sort','date');
   set('rd-order','manga_rd_order','desc');
   const sub=document.getElementById('rd-subdirs');if(sub)sub.checked=localStorage.getItem('manga_rd_subdirs')==='1';
+  rdSyncSortControls();
   rdApplyCols();
 }
 const RD_DIR_HIST_KEY='manga_rd_dirs', RD_DIR_HIST_MAX=10;
@@ -3548,13 +3617,15 @@ function rdDelFav(e,i){
   clearTimeout(rdDelTimer);rdDelTimer=null;
   const f=rdFavs[i], k=rdChipKey(f.field,f.value);
   rdSel=rdSel.filter(s=>rdChipKey(s.field,s.value)!==k);
-  rdFavs.splice(i,1);rdSaveFavs();rdRenderFavs();rdLoad();
+  rdFavs.splice(i,1);rdSaveFavs();rdRenderFavs();rdMaybeRestorePage();rdLoad();
 }
 function rdToggleFav(i){
   const f=rdFavs[i], k=rdChipKey(f.field,f.value);
   const at=rdSel.findIndex(s=>rdChipKey(s.field,s.value)===k);
   if(at>=0)rdSel.splice(at,1);
   else rdSel.push({field:f.field,value:f.value,op:'contains'});
+  if(!rdSel.some(s=>rdChipKey(s.field,s.value)===k))rdApplyFilterPage();
+  else rdMaybeRestorePage();
   rdRenderFavs();rdLoad();
 }
 function rdQuickInput(){
@@ -3573,12 +3644,23 @@ function rdQuickKey(e){
   }
   if(!rdSel.some(s=>rdChipKey(s.field,s.value)===k))
     rdSel.push({field:f,value:v,op:'contains'});
+  rdApplyFilterPage();
   document.getElementById('rd-quick').value='';
   rdRenderFavs();rdLoad();
 }
-function rdRemoveCond(id){const el=document.getElementById(id);if(el)el.remove();rdLoad()}
+function rdApplyFilterPage(){
+  if(rdPageBeforeFilter===null)rdPageBeforeFilter=rdListPage;
+  rdListPage=0;rdExpanded.clear();rdGroupPages={};
+}
+function rdMaybeRestorePage(){
+  if(rdPageBeforeFilter===null)return;
+  if(rdConditions().length)return;
+  rdListPage=rdPageBeforeFilter;rdPageBeforeFilter=null;
+  rdExpanded.clear();rdGroupPages={};
+}
+function rdRemoveCond(id){const el=document.getElementById(id);if(el)el.remove();rdMaybeRestorePage();rdLoad()}
 let rdCondTimer=null;
-function rdCondInput(){if(rdCondTimer)clearTimeout(rdCondTimer);rdCondTimer=setTimeout(rdLoad,250)}
+function rdCondInput(){if(rdCondTimer)clearTimeout(rdCondTimer);rdCondTimer=setTimeout(()=>{rdApplyFilterPage();rdLoad()},250)}
 function rdAddCondRow(field,op,value){
   const box=document.getElementById('rd-conds');
   const id='rdc'+Date.now()+Math.floor(Math.random()*100000);
@@ -3618,6 +3700,7 @@ function rdViewReqBody(force){
     join:document.getElementById('rd-join').value,
     subdirs:!!document.getElementById('rd-subdirs')?.checked,
     force:!!force,view:rdViewMode(),sort:rdSortMode(),order:rdOrder(),
+    seed:(rdSortMode()==='random'?rdRandomSeed:''),
     page:rdListPage,expanded:[...rdExpanded],group_pages:rdGroupPages};
 }
 function rdLoad(force,quiet){
@@ -3653,11 +3736,70 @@ function rdApplyCols(){
   try{localStorage.setItem('manga_rd_cols',String(n))}catch(e){}
   document.getElementById('rd-grid').style.gridTemplateColumns='repeat('+n+',1fr)';
 }
+let rdPagerDesc='';
+function rdPageWindow(cur,total){
+  const box=document.getElementById('rd-more');
+  const width=box?box.clientWidth:window.innerWidth;
+  const avail=Math.max(120,width-88);
+  const count=Math.max(3,Math.min(total,Math.floor(avail/32)));
+  if(total<=count)return Array.from({length:total},(_,i)=>i);
+  const inner=Math.max(1,count-2);
+  const start=Math.max(1,Math.min(total-inner-1,cur-Math.floor(inner/2)));
+  const s=new Set([0,total-1]);
+  for(let i=start;i<start+inner;i++)s.add(i);
+  const arr=[...s].sort((a,b)=>a-b);
+  const out=[];
+  arr.forEach((i,idx)=>{
+    if(idx&&i>arr[idx-1]+1)out.push(-1);
+    out.push(i);
+  });
+  return out;
+}
+window.addEventListener('resize',()=>{if(rdRenderMeta)rdPager((rdRenderMeta.pages)||1,rdPagerDesc)});
 function rdPager(totalPages,countDesc){
-  document.getElementById('rd-more').innerHTML=totalPages<=1?countDesc:
-    '<button class="outline" onclick="rdTurn(-1)"'+(rdListPage<=0?' disabled':'')+'>上页</button> '+
-    '<span style="font-size:12px;color:#666;margin:0 8px">'+(rdListPage+1)+' / '+totalPages+' ('+countDesc+')</span> '+
-    '<button class="outline" onclick="rdTurn(1)"'+(rdListPage>=totalPages-1?' disabled':'')+'>下页</button>'}
+  rdPagerDesc=countDesc||'';
+  const box=document.getElementById('rd-more');
+  if(totalPages<=1){box.innerHTML=countDesc;return}
+  const cur=rdListPage,total=totalPages;
+  const dots=rdPageWindow(cur,total).map(i=>i<0?'<span class="pg-ell">…</span>':
+    '<button class="pg-dot'+(i===cur?' cur':'')+'" onclick="rdTurnTo('+i+')">'+(i+1)+'</button>').join('');
+  box.innerHTML='<div class="rd-pager">'+
+    '<button class="outline" onclick="rdTurn(-1)"'+(cur<=0?' disabled':'')+'>‹</button>'+
+    '<div class="pg-dots">'+dots+'</div>'+
+    '<button class="outline" onclick="rdTurn(1)"'+(cur>=total-1?' disabled':'')+'>›</button>'+
+    '</div><div class="rd-pager" style="margin-top:4px">'+
+    '<span class="pg-info" title="'+(cur+1)+' / '+total+' ('+countDesc+')">'+
+      (cur+1)+' / '+total+' ('+countDesc+')</span>'+
+    '<button class="outline pg-jump" onclick="rdOpenPagerJump(event)">☰</button>'+
+    '<div class="pg-pop" id="rd-pager-pop" style="display:none"></div>'+
+    '</div>';
+}
+function rdTurnTo(i){
+  const max=(rdRenderMeta&&rdRenderMeta.pages)?rdRenderMeta.pages:1;
+  const np=Math.max(0,Math.min(i,max-1));
+  if(np===rdListPage)return;
+  rdListPage=np;rdExpanded.clear();rdGroupPages={};
+  rdLoad(false,true);
+  window.scrollTo({top:document.getElementById('rd-grid').offsetTop,behavior:'instant'});
+}
+function rdOpenPagerJump(e){
+  const pop=document.getElementById('rd-pager-pop');
+  if(pop.style.display==='block'){pop.style.display='none';return}
+  const total=(rdRenderMeta&&rdRenderMeta.pages)||1;
+  pop.innerHTML=Array.from({length:total},(_,i)=>
+    '<div class="'+(i===rdListPage?'cur':'')+'" onclick="rdTurnTo('+i+')">'+(i+1)+'</div>').join('');
+  const r=e&&e.currentTarget?e.currentTarget.getBoundingClientRect():null;
+  pop.style.left=Math.max(4,(r?r.left:window.innerWidth/2-66))+'px';
+  pop.style.top=Math.max(4,(r?r.top-window.innerHeight*0.5:window.innerHeight*0.25))+'px';
+  pop.style.display='block';
+  const cur=pop.querySelector('.cur');
+  if(cur)cur.scrollIntoView({block:'center'});
+}
+document.addEventListener('click',e=>{
+  const pop=document.getElementById('rd-pager-pop');
+  if(pop&&pop.style.display==='block'&&!pop.contains(e.target)&&
+     !e.target.classList.contains('pg-jump'))pop.style.display='none';
+});
 function rdRenderGrid(){
   rdApplyCols();
   const grid=document.getElementById('rd-grid');
@@ -3730,6 +3872,45 @@ function rdPageUrl(entry){
   return '/api/reader/page?'+new URLSearchParams({
     name:rdView.open_name||rdView.name,src_dir:rdDir(),entry:entry,size:rdView.size||0});
 }
+function rdPageLabel(){return (rdPageIdx+1)+' / '+(rdView&&rdView.pages?rdView.pages.length:0)}
+function rdSyncPageNo(){
+  const el=document.getElementById('rd-page-no');
+  if(el)el.textContent=rdView&&rdView.pages&&rdView.pages.length?rdPageLabel():'选页';
+}
+function rdSetPage(n){
+  if(!rdView||!rdView.pages||!rdView.pages.length)return;
+  n=Math.max(0,Math.min(rdView.pages.length-1,n));
+  if(rdMode()==='scroll'){
+    const stage=document.getElementById('rd-stage');
+    const per=stage.scrollHeight/rdView.pages.length;
+    stage.scrollTop=Math.max(0,Math.min(stage.scrollHeight,n*per));
+    rdOnScroll();
+  }else{
+    rdPageIdx=n;rdRenderPage();
+  }
+}
+function rdOpenPageJump(e){
+  const menu=document.getElementById('rd-page-jump');
+  if(menu.style.display==='block'){menu.style.display='none';return}
+  if(!rdView||!rdView.pages||!rdView.pages.length)return;
+  menu.innerHTML=rdView.pages.map((_,i)=>
+    '<div class="'+(i===rdPageIdx?'cur':'')+'" onclick="rdJumpTo('+i+')">'+(i+1)+'</div>').join('');
+  const r=(e&&e.currentTarget?e.currentTarget.getBoundingClientRect():null);
+  menu.style.left=Math.max(4,(r?r.left:window.innerWidth/2-66))+'px';
+  menu.style.top=((r?r.bottom:50)+4)+'px';
+  menu.style.display='block';
+  const cur=menu.querySelector('.cur');
+  if(cur)cur.scrollIntoView({block:'center'});
+}
+function rdJumpTo(i){
+  document.getElementById('rd-page-jump').style.display='none';
+  rdSetPage(i);
+}
+document.addEventListener('click',e=>{
+  const menu=document.getElementById('rd-page-jump');
+  if(menu&&menu.style.display==='block'&&
+     !menu.contains(e.target)&&e.target.id!=='rd-page-no')menu.style.display='none';
+});
 function rdRenderPage(){
   if(!rdView)return;
   const stage=document.getElementById('rd-stage');
@@ -3776,8 +3957,7 @@ function rdRenderPage(){
   const next=rdPageIdx+1;
   if(next<rdView.pages.length){const p=new Image();p.src=rdPageUrl(rdView.pages[next])}
   stage.scrollTop=0;
-  document.getElementById('rd-page-no').textContent=
-    (rdPageIdx+1)+' / '+rdView.pages.length;
+  rdSyncPageNo();
   document.getElementById('rd-mode-btn').textContent=
     (RD_MODES.find(m=>m[0]===mode)||RD_MODES[0])[1];
 }
@@ -3801,8 +3981,7 @@ function rdRenderScroll(reset){
   const at=Math.max(0,Math.min(rdView.pages.length-1,
     Math.round(stage.scrollTop/(stage.scrollHeight/rdView.pages.length))));
   rdPageIdx=at;
-  document.getElementById('rd-page-no').textContent=
-    (rdPageIdx+1)+' / '+rdView.pages.length;
+  rdSyncPageNo();
   document.getElementById('rd-mode-btn').textContent='↕↕';
 }
 function rdOnScroll(){
@@ -3811,7 +3990,7 @@ function rdOnScroll(){
   const at=Math.max(0,Math.min(rdView.pages.length-1,
     Math.round(stage.scrollTop/(stage.scrollHeight/rdView.pages.length))));
   rdPageIdx=at;
-  document.getElementById('rd-page-no').textContent=(at+1)+' / '+rdView.pages.length;
+  rdSyncPageNo();
   stage.querySelectorAll('img').forEach(img=>{
     if(img.getAttribute('src'))return;
     if(Math.abs(parseInt(img.dataset.p)-at)<=8)img.src=rdPageUrl(rdView.pages[parseInt(img.dataset.p)]);
@@ -3856,6 +4035,7 @@ function rdTouchEnd(e){
 }
 function rdDoClose(){
   document.getElementById('reader-modal').classList.remove('show');
+  document.getElementById('rd-page-jump').style.display='none';
   document.getElementById('rd-stage').innerHTML='';
   document.documentElement.classList.remove('rd-open');
   document.body.classList.remove('rd-open');
@@ -4094,6 +4274,7 @@ function mdApply(){
   if(!mdPick.length){closeDetail();return}
   for(const x of mdPick)rdAddCondRow(x.field,'contains',x.value);
   closeDetail();
+  rdApplyFilterPage();
   rdLoad();
 }
 
@@ -5065,7 +5246,7 @@ class Handler(BaseHTTPRequestHandler):
                 bool(body.get("force", False)), body.get("view", "grid"),
                 body.get("sort", "date"), body.get("order", "desc"),
                 body.get("page", 0), body.get("expanded", []),
-                body.get("group_pages", {})))
+                body.get("group_pages", {}), body.get("seed")))
             return
         if path == "/api/reader/list":
             self._json(API.reader_list(body.get("src_dir", ""),
