@@ -104,8 +104,39 @@ def write_api_log(kind, detail=None):
 
 CLIENT_LOG_BUF = []
 
+class AdjustableSemaphore:
+    """可运行时调整并发数的信号量。"""
+    def __init__(self, value):
+        self._value = int(value)
+        self._cond = threading.Condition()
+
+    def acquire(self):
+        with self._cond:
+            while self._value <= 0:
+                self._cond.wait()
+            self._value -= 1
+
+    def release(self):
+        with self._cond:
+            self._value += 1
+            self._cond.notify()
+
+    def set_value(self, value):
+        with self._cond:
+            old = self._value
+            self._value = max(1, min(THUMB_MAX_WORKERS, int(value)))
+            if self._value > old:
+                self._cond.notify(self._value - old)
+
+    def get_value(self):
+        with self._cond:
+            return self._value
+
+
+THUMB_MAX_WORKERS = 32
+THUMB_GATE = AdjustableSemaphore(8)
 THUMB_POOL = concurrent.futures.ThreadPoolExecutor(
-    max_workers=4, thread_name_prefix="reader-thumb")
+    max_workers=THUMB_MAX_WORKERS, thread_name_prefix="reader-thumb")
 
 
 def flush_client_logs():
@@ -151,6 +182,7 @@ SCAN_WORKERS = {}   # scan_id -> {running, stop, log[], stats}
 CLS_WORKERS = {}    # cls_id -> {running, stop, log[], result}
 UPLOAD_PLANS = {}   # plan_id -> prepare 结果
 UPLOAD_WORKERS = {} # upload_id -> {running, log[], result}
+DELETE_WORKERS = {} # delete_id -> {running, log[], result, progress}
 
 # 最近一次扫描扫到的文件名。浏览页默认只看这批 ——
 # 库里可能堆着几万条历史记录, 但用户此刻关心的是"刚扫的这批"。
@@ -609,6 +641,23 @@ def rename_local_conflict_files(paths, remote_names=None, compare_root=None):
             "failed": failed, "old_names": old_names, "new_names": new_names}
 
 
+def reader_full_path(src_dir, rel):
+    """阅读页文件项转成删除用的完整路径。"""
+    rel = str(rel or "").strip()
+    if not rel:
+        return ""
+    if src_layer.is_remote(rel):
+        return rel
+    if os.path.isabs(rel):
+        return rel
+    if src_layer.is_remote(src_dir):
+        root = src_dir.rstrip("/")
+        if rel.startswith(root + "/"):
+            return rel
+        return root + "/" + rel.lstrip("/")
+    return os.path.join(os.path.abspath(src_dir), rel)
+
+
 def remove_dir_listing_entry(full_path):
     """删除成功后, 同步从 dir_listing 清掉对应缓存项。"""
     try:
@@ -1062,6 +1111,103 @@ class API:
                 "progress": w.get("progress"), "result": w["result"]}
 
     @staticmethod
+    def reader_delete_start(paths, src_dir=None):
+        uid = "delete_" + str(int(time.time() * 1000))
+        paths = [str(p).strip() for p in (paths or []) if str(p or "").strip()]
+        if src_dir:
+            paths = [reader_full_path(src_dir, p) for p in paths]
+            paths = [p for p in paths if p]
+        w = {"running": True, "log": [], "result": None,
+             "progress": {"done": 0, "total": len(paths), "current": ""}}
+        DELETE_WORKERS[uid] = w
+
+        def log(msg):
+            w["log"].append(str(msg))
+
+        def worker():
+            ok, fail = 0, 0
+            results = []
+            roots = []
+            try:
+                for full in paths:
+                    w["progress"]["current"] = full
+                    try:
+                        if src_layer.is_remote(full):
+                            root, rel = os.path.split(full)
+                            root = root.rstrip("/")
+                            if not root or not rel:
+                                fail += 1
+                                results.append([full, "fail", "路径错误"])
+                                log("路径错误: " + full)
+                                continue
+                            s = src_layer.get_source(root)
+                            ret, msg = s.delete(rel)
+                            if ret != "ok":
+                                fail += 1
+                                results.append([full, "fail", str(msg)[:200]])
+                                log("删除失败: " + full + " " + str(msg)[:200])
+                                continue
+                        else:
+                            os.remove(full)
+                        removed = remove_dir_listing_entry(full)
+                        if removed:
+                            roots.append(removed)
+                        ok += 1
+                        results.append([full, "ok", "已删除"])
+                        log("已删除: " + full)
+                    except Exception as ex:
+                        fail += 1
+                        results.append([full, "fail", str(ex)[:200]])
+                        log("删除失败: " + full + " " + str(ex)[:200])
+                    w["progress"]["done"] += 1
+                for root in dict.fromkeys(roots):
+                    refresh_reader_snapshot(root)
+                if ok and not roots:
+                    invalidate_reader_snapshot()
+                w["result"] = {"ok": ok, "fail": fail, "results": results}
+                write_op_log("阅读页删除漫画", {"delete_id": uid, "ok": ok,
+                                          "fail": fail, "paths": paths})
+            except Exception as ex:
+                w["result"] = {"ok": 0, "fail": len(paths),
+                               "error": str(ex)[:300], "results": []}
+                log("删除任务失败: " + str(ex)[:300])
+            finally:
+                w["running"] = False
+                w["progress"]["current"] = ""
+
+        threading.Thread(target=worker, daemon=True).start()
+        return {"delete_id": uid, "total": len(paths)}
+
+    @staticmethod
+    def reader_delete_all(src_dir, conditions, join, subdirs, sort, order,
+                          seed, view):
+        snap = _reader_get_snapshot(src_dir, bool(subdirs), False)
+        if snap.get("error"):
+            return snap
+        items = [dict(x) for x in snap["items"]]
+        conds = [c for c in (conditions or [])
+                 if (str((c or {}).get("value") or "").strip()
+                     or (c or {}).get("op") in ("empty", "not_empty"))]
+        if conds:
+            items = [it for it in items if (
+                all(_reader_match(it, c) for c in conds) if join == "and"
+                else any(_reader_match(it, c) for c in conds))]
+        if sort == "random":
+            random.Random(str(seed or "")).shuffle(items)
+        paths = [reader_full_path(src_dir, it.get("open_name") or it.get("name"))
+                 for it in items]
+        paths = [p for p in paths if p]
+        return {"keys": paths, "total": len(paths)}
+
+    @staticmethod
+    def reader_delete_status(uid):
+        w = DELETE_WORKERS.get(uid)
+        if not w:
+            return {"error": "无效 delete_id"}
+        return {"running": w["running"], "log": w["log"],
+                "progress": w["progress"], "result": w["result"]}
+
+    @staticmethod
     def scan_start(dirs, db, rescan, recursive=True):
         sid = f"scan_{int(time.time())}"
         log_dir = os.path.join(BASE, "logs", "scan")
@@ -1267,8 +1413,7 @@ class API:
                         all(_reader_match(it, c) for c in conds) if join == "and"
                         else any(_reader_match(it, c) for c in conds))]
                 if sort_mode == "random":
-                    try: random.Random(int(seed_key)).shuffle(items)
-                    except Exception: random.shuffle(items)
+                    random.Random(seed_key).shuffle(items)
                 else:
                     _reader_sort_items(items, sort_mode, order or "desc")
                 for idx, it in enumerate(items):
@@ -1295,6 +1440,7 @@ class API:
             page = max(0, int(page or 0))
             page_size = 30
             result = {"in_dir": snap["in_dir"], "total": len(items), "page": page}
+            result["delete_all_key"] = view_key
 
             if view == "grid":
                 pages = max(1, (len(items) + page_size - 1) // page_size)
@@ -2188,7 +2334,17 @@ checkbox-row{display:block;margin:4px 0}
 .rd-chip.on.fav::before{color:#fff}
 .rd-grid{display:grid;gap:2px;grid-template-columns:repeat(2,1fr);margin:0 -12px;background:#000}
 .rd-card{background:#fff;border-radius:0;overflow:hidden;box-shadow:none;
-  cursor:pointer}
+  cursor:pointer;position:relative}
+.rd-card.rd-picked,.rd-gcard.rd-picked{outline:3px solid #d32f2f;outline-offset:-3px}
+.rd-card.rd-picked::after,.rd-gcard.rd-picked::after{content:'✓';position:absolute;right:6px;top:6px;
+  width:24px;height:24px;border-radius:50%;background:#d32f2f;color:#fff;
+  display:flex;align-items:center;justify-content:center;font-size:16px;
+  font-weight:bold;z-index:2}
+.rd-delbar{display:flex;flex-wrap:wrap;gap:6px;align-items:center;
+  margin:6px 0;padding:6px;background:#fff;border-radius:6px}
+.rd-delbar button{padding:5px 8px;font-size:12px}
+.rd-delbar .danger{background:#d32f2f;color:#fff}
+.rd-del-status{font-size:12px;color:#d32f2f;flex:1 1 100%;min-height:16px}
 .rd-thumb{width:100%;aspect-ratio:3/4;background:#eee;object-fit:cover;display:block}
 .rd-meta{padding:3px 5px;background:#fff}
 .rd-meta-btn{cursor:pointer}
@@ -2209,7 +2365,7 @@ checkbox-row{display:block;margin:4px 0}
   background:#f5f5f5;color:#555;word-break:break-all;padding:6px 0}
 .rd-gstrip{flex:1;display:flex;gap:6px;overflow-x:auto;padding:6px;
   -webkit-overflow-scrolling:touch;min-width:0}
-.rd-gcard{flex:0 0 104px;width:104px;cursor:pointer}
+.rd-gcard{flex:0 0 104px;width:104px;cursor:pointer;position:relative}
 .rd-gcard img{width:104px;height:140px;object-fit:cover;background:#eee;
   border-radius:3px;display:block}
 .rd-gname{font-size:12px;line-height:1.35;color:#555;margin-top:3px;
@@ -2266,6 +2422,15 @@ body.rd-open .nav{display:none}
         <button class="outline" onclick="rdClearCache()">清空缓存</button>
       </div>
       <p style="font-size:12px;color:#888">缓存远程漫画整包；超出上限时自动清理最久未打开的。</p>
+      <div style="margin-top:10px"><b>缩略图并发数</b></div>
+      <div>同时生成/加载缩略图的数量:
+        <input type="number" id="rd-thumb-workers" min="1" max="32" step="1"
+               style="width:90px;padding:5px" value="8">
+      </div>
+      <div class="row" style="gap:8px;margin-top:8px">
+        <button class="outline" onclick="rdSaveThumbWorkers()">保存并发数</button>
+      </div>
+      <p style="font-size:12px;color:#888">调大加载更快，但远程 WebDAV 和手机负载也会更高；范围 1-32。</p>
     </div>
   </div>
 </div>
@@ -2322,6 +2487,8 @@ body.rd-open .nav{display:none}
               onclick="rdReshuffle()" style="display:none;padding:4px 8px;font-size:12px">换一批</button>
     </label>
     <span id="rd-count" style="font-size:12px;color:#666"></span>
+    <button type="button" class="outline" id="rd-del-mode-btn"
+            onclick="rdToggleDeleteMode()" style="padding:4px 8px;font-size:12px">删除模式</button>
   </div>
 </div>
 <div class="card">
@@ -2354,6 +2521,17 @@ body.rd-open .nav{display:none}
   </div>
   <div class="rd-fav" id="rd-favs"></div>
   <div id="rd-conds"></div>
+</div>
+<div class="card" id="rd-delbar" style="display:none">
+  <div class="rd-delbar">
+    <button type="button" class="outline" onclick="rdSelectPage()">选中当页</button>
+    <button type="button" class="outline" onclick="rdSelectAllFiltered()">全选当前筛选</button>
+    <button type="button" class="outline" onclick="rdClearSelected()">清空选择</button>
+    <button type="button" class="outline danger" onclick="rdConfirmDelete()">确认删除</button>
+    <button type="button" class="outline" onclick="rdExitDeleteMode()">退出</button>
+    <span id="rd-del-count" style="font-size:12px;color:#666"></span>
+    <span id="rd-del-status" class="rd-del-status"></span>
+  </div>
 </div>
 <div class="rd-grid" id="rd-grid"></div>
 <div id="rd-more" class="rd-more" style="text-align:center;margin:10px 0"></div>
@@ -3337,6 +3515,8 @@ function toggleSettings(){const m=document.getElementById('settings-modal');
   if(show){
     try{const v=localStorage.getItem('manga_cache_max_mb');
       if(v)document.getElementById('rd-cache-max').value=v;}catch(e){}
+    try{const v=localStorage.getItem('manga_thumb_workers');
+      if(v)document.getElementById('rd-thumb-workers').value=v;}catch(e){}
     rdLoadCacheStats();
   }
 }
@@ -3348,6 +3528,18 @@ function rdSaveCacheMax(){
   fetch('/api/cache/max',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({max_mb:mb})})
     .then(r=>r.json()).then(()=>rdLoadCacheStats());
+}
+function rdSaveThumbWorkers(){
+  const el=document.getElementById('rd-thumb-workers');
+  const v=Math.max(1,Math.min(32,parseInt(el?.value)||8));
+  if(el)el.value=v;
+  try{localStorage.setItem('manga_thumb_workers',String(v))}catch(e){}
+  fetch('/api/thumb/concurrency',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({value:v})})
+    .then(r=>r.json()).then(d=>{
+      if(d.error)alert(d.error);
+      else if(el)el.value=d.value;
+    });
 }
 function rdClearCache(){fetch('/api/cache/clear',{method:'POST'}).then(r=>r.json()).then(d=>{
   if(d.ok){rdLoadCacheStats();alert('缓存已清空')}})}
@@ -3364,7 +3556,7 @@ let rdSel=[], rdItems=[], rdView=null, rdPageIdx=0, rdQuickTimer=null, rdHistory
 let rdExpanded=new Set(), rdGroupPages={}, rdListPage=0, rdDirTotal=0, rdPageReq=0, rdLoaded=false, rdLoadedKey="", rdPageBeforeFilter=null;
 let rdRenderMeta=null;
 let rdViewReq=0;
-let rdRandomSeed=String(Date.now());
+let rdRandomSeed=(()=>{try{return localStorage.getItem('manga_rd_random_seed')||'1'}catch(e){return '1'}})();
 const RD_PAGE_SIZE=30;
 function rdSortMode(){const el=document.getElementById('rd-sort');
   const v=el?el.value:(localStorage.getItem('manga_rd_sort')||'date');
@@ -3381,15 +3573,78 @@ function rdSyncSortControls(){
 }
 function rdChangeSort(){
   const mode=rdSortMode();
-  if(mode==='random')rdRandomSeed=String(Date.now());
   localStorage.setItem('manga_rd_sort',mode);
   localStorage.setItem('manga_rd_order',rdOrder());
   rdSyncSortControls();
   rdListPage=0;rdExpanded.clear();rdGroupPages={};rdLoad()
 }
-function rdReshuffle(){
+function rdSetRandomSeed(){
   rdRandomSeed=String(Date.now())+'-'+Math.floor(Math.random()*100000);
-  rdListPage=0;rdExpanded.clear();rdGroupPages={};rdLoad()
+  try{localStorage.setItem('manga_rd_random_seed',rdRandomSeed)}catch(e){}
+}
+function rdReshuffle(){rdSetRandomSeed();rdListPage=0;rdExpanded.clear();rdGroupPages={};rdLoad()}
+let rdDeleteMode=false, rdPicked=new Set(), rdDeleteId='';
+function rdPickKey(it){return String((it&&(it.open_name||it.name))||'')}
+function rdSyncDeleteBar(){
+  const bar=document.getElementById('rd-delbar');
+  const btn=document.getElementById('rd-del-mode-btn');
+  const cnt=document.getElementById('rd-del-count');
+  if(bar)bar.style.display=rdDeleteMode?'':'none';
+  if(btn)btn.textContent=rdDeleteMode?'退出删除':'删除模式';
+  if(cnt)cnt.textContent=rdDeleteMode?('已选 '+rdPicked.size+' 本'):'';
+  document.querySelectorAll('.rd-card').forEach(el=>el.classList.toggle('rd-picked',rdPicked.has(el.dataset.key)));
+}
+function rdToggleDeleteMode(){
+  rdDeleteMode=!rdDeleteMode;
+  if(!rdDeleteMode)rdPicked.clear();
+  rdSyncDeleteBar();rdRenderView();
+}
+function rdExitDeleteMode(){if(rdDeleteMode)rdToggleDeleteMode()}
+function rdClickItem(i){
+  if(!rdDeleteMode){rdOpen(i);return}
+  const key=rdPickKey(rdItems[i]);if(!key)return;
+  if(rdPicked.has(key))rdPicked.delete(key);else rdPicked.add(key);
+  rdSyncDeleteBar();
+}
+function rdSelectPage(){rdItems.forEach(it=>{const k=rdPickKey(it);if(k)rdPicked.add(k)});rdSyncDeleteBar()}
+function rdClearSelected(){rdPicked.clear();rdSyncDeleteBar()}
+function rdSelectAllFiltered(){
+  const st=document.getElementById('rd-del-status');
+  if(st)st.textContent='正在统计全选结果…';
+  const body=rdViewReqBody(false);
+  fetch('/api/reader/delete/all',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify(body)}).then(r=>r.json()).then(d=>{
+      if(d.error){if(st)st.textContent=d.error;return}
+      if(Array.isArray(d.keys))d.keys.forEach(k=>rdPicked.add(String(k)));
+      rdSyncDeleteBar();
+      if(st)st.textContent='已选当前筛选 '+rdPicked.size+' 本';
+    }).catch(e=>{if(st)st.textContent='全选失败: '+e});
+}
+function rdConfirmDelete(){
+  if(!rdPicked.size){alert('请先选择要删除的漫画');return}
+  if(!confirm('确认删除选中的 '+rdPicked.size+' 本漫画？删除后不可恢复。'))return;
+  const st=document.getElementById('rd-del-status');
+  if(st)st.textContent='删除任务已提交，正在后台执行…';
+  fetch('/api/reader/delete/start',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({src_dir:rdDir(),paths:[...rdPicked]})})
+    .then(r=>r.json()).then(d=>{
+      if(d.error){if(st)st.textContent=d.error;return}
+      rdDeleteId=d.delete_id;
+      rdPicked.clear();rdSyncDeleteBar();rdPollDelete();
+    }).catch(e=>{if(st)st.textContent='删除提交失败: '+e});
+}
+function rdPollDelete(){
+  if(!rdDeleteId)return;
+  fetch('/api/reader/delete/status?id='+encodeURIComponent(rdDeleteId)).then(r=>r.json()).then(d=>{
+    if(d.error)return;
+    const p=d.progress||{};
+    const st=document.getElementById('rd-del-status');
+    if(st)st.textContent='后台删除 '+p.done+' / '+p.total+(d.running?'':' 已完成');
+    if(d.running){setTimeout(rdPollDelete,1000);return}
+    const r=d.result||{};
+    if(st)st.textContent='删除完成: 成功 '+(r.ok||0)+'，失败 '+(r.fail||0);
+    rdDeleteId='';rdLoad(false,true);
+  }).catch(()=>setTimeout(rdPollDelete,2000));
 }
 function rdItemCmp(a,b){const mode=rdSortMode(), sign=rdOrder()==='asc'?1:-1;
   const dateKey=it=>{const y=Number(it.year)||0,m=Number(it.month)||0,d=Number(it.day)||0;
@@ -3440,8 +3695,8 @@ function rdRenderGroups(){
       const open=it.open_name||it.name;
       const src=rdSrcAttr(prevSrc,open);
       if(src)openSet[open]=prevSrc[open];
-      return '<div class="rd-gcard">'+
-        '<img alt="" onclick="rdOpen('+it._ui+')" data-name="'+esc(open)+'" data-size="'+it.size+'"'+src+'>'+
+      return '<div class="rd-gcard'+(rdPicked.has(rdPickKey(it))?' rd-picked':'')+'" data-key="'+esc(rdPickKey(it))+'">'+
+        '<img alt="" onclick="rdClickItem('+it._ui+')" data-name="'+esc(open)+'" data-size="'+it.size+'"'+src+'>'+
         '<div class="rd-gname rd-meta-btn" onclick="rdShowDetail('+it._ui+')">'+esc(it.title_original||it.title||it.name)+'</div></div>';
     }).join('');
     let pager='';
@@ -3453,8 +3708,8 @@ function rdRenderGroups(){
     }
     const rest=exp?'<div class="rd-gexpand">'+gItems.map(it=>{
       const open=it.open_name||it.name;
-      return '<div class="rd-card">'+
-        '<img class="rd-thumb" style="cursor:pointer" onclick="rdOpen('+it._ui+')" alt="" data-name="'+esc(open)+'" data-size="'+it.size+'"'+rdSrcAttr(openSet,open)+'>'+
+      return '<div class="rd-card'+(rdPicked.has(rdPickKey(it))?' rd-picked':'')+'" data-key="'+esc(rdPickKey(it))+'">'+
+        '<img class="rd-thumb" onclick="rdClickItem('+it._ui+')" loading="lazy" alt="" data-name="'+esc(open)+'" data-size="'+it.size+'"'+rdSrcAttr(openSet,open)+'>'+
         '<div class="rd-meta rd-meta-btn" onclick="rdShowDetail('+it._ui+')">'+
         '<div class="rd-name">'+esc(it.title_original||it.title||it.name)+'</div></div></div>';
     }).join('')+pager+'</div>':'';
@@ -3463,6 +3718,7 @@ function rdRenderGroups(){
       '<button class="rd-gmore" onclick="rdToggleGroup('+i+')">'+(exp?'收起':'展开')+'</button></div>'+rest;
   }).join('')||'<div class="rd-loading">没有符合条件的漫画</div>';
   rdFillThumbs(grid);
+  rdSyncDeleteBar();
   const pages=(rdRenderMeta&&rdRenderMeta.pages)||1;
   rdPager(pages,'共 '+((rdRenderMeta&&rdRenderMeta.total_groups)||0)+' 组 / '+((rdRenderMeta&&rdRenderMeta.total)||0)+' 本');
 }
@@ -3811,13 +4067,14 @@ function rdRenderGrid(){
     it._ui=i;
     const sub=it.page_count?('共 '+it.page_count+' 页'):'页数未知';
     const date=it.year?((it.year||'')+'-'+String(it.month||0).padStart(2,'0')+'-'+String(it.day||0).padStart(2,'0')):'';
-    return '<div class="rd-card">'+
-      '<img class="rd-thumb" style="cursor:pointer" onclick="rdOpen('+i+')" loading="lazy" alt="" data-name="'+esc(it.open_name||it.name)+'" data-size="'+it.size+'"'+rdSrcAttr(prevSrc,it.open_name||it.name)+'>'+
+    return '<div class="rd-card'+(rdPicked.has(rdPickKey(it))?' rd-picked':'')+'" data-key="'+esc(rdPickKey(it))+'">'+
+      '<img class="rd-thumb" onclick="rdClickItem('+i+')" loading="lazy" alt="" data-name="'+esc(it.open_name||it.name)+'" data-size="'+it.size+'"'+rdSrcAttr(prevSrc,it.open_name||it.name)+'>'+
       '<div class="rd-meta rd-meta-btn" onclick="rdShowDetail('+i+')" title="查看元数据并筛选">'+
       '<div class="rd-name">'+esc(it.title_original||it.title||it.name)+'</div>'+
       '<div class="rd-meta-row"><span>'+esc(sub)+'</span><span class="rd-date">'+esc(date)+'</span></div></div></div>';
   }).join('')||'<div class="rd-loading">没有符合条件的漫画</div>';
   rdFillThumbs(grid);
+  rdSyncDeleteBar();
   const pages=(rdRenderMeta&&rdRenderMeta.pages)||1;
   rdPager(pages,'共 '+((rdRenderMeta&&rdRenderMeta.total)||0)+' 本 (目录里 '+rdDirTotal+' 本)');
 }
@@ -4968,6 +5225,10 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as ex:
                 self._json({"error": str(ex)})
             return
+        if path == "/api/thumb/concurrency":
+            self._json({"value": THUMB_GATE.get_value(),
+                        "max": THUMB_MAX_WORKERS})
+            return
         if path == "/api/scope":
             n = LAST_SCAN["names"]
             self._json({"scan_count": (len(n) if n is not None else None),
@@ -4976,6 +5237,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/detail":
             name = qs.get("name", [""])[0]
             self._json(API.detail(name))
+            return
+        if path == "/api/reader/delete/status":
+            self._json(API.reader_delete_status(qs.get("id", [""])[0]))
             return
         if path == "/api/upload/status":
             self._json(API.upload_status(qs.get("id", [""])[0]))
@@ -5039,7 +5303,11 @@ class Handler(BaseHTTPRequestHandler):
             src_dir = qs.get("src_dir", [""])[0]
             size = qs.get("size", ["0"])[0]
             nocache = qs.get("nocache", ["0"])[0] in ("1", "true", "True")
-            got = THUMB_POOL.submit(API.reader_thumb, name, size, src_dir, nocache).result(timeout=40)
+            THUMB_GATE.acquire()
+            try:
+                got = THUMB_POOL.submit(API.reader_thumb, name, size, src_dir, nocache).result(timeout=40)
+            finally:
+                THUMB_GATE.release()
             if not got:
                 self.send_error(404)
                 return
@@ -5248,6 +5516,19 @@ class Handler(BaseHTTPRequestHandler):
                 body.get("page", 0), body.get("expanded", []),
                 body.get("group_pages", {}), body.get("seed")))
             return
+        if path == "/api/reader/delete/start":
+            result = API.reader_delete_start(body.get("paths", []),
+                                             body.get("src_dir", ""))
+            self._json(result)
+            return
+        if path == "/api/reader/delete/all":
+            result = API.reader_delete_all(
+                body.get("src_dir", ""), body.get("conditions", []),
+                body.get("join", "and"), bool(body.get("subdirs", False)),
+                body.get("sort", "date"), body.get("order", "desc"),
+                body.get("seed"), body.get("view", "grid"))
+            self._json(result)
+            return
         if path == "/api/reader/list":
             self._json(API.reader_list(body.get("src_dir", ""),
                                        body.get("conditions", []),
@@ -5264,6 +5545,16 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": True, "max_mb": mb})
             except Exception as ex:
                 write_op_log("设置阅读缓存上限失败", {"error": str(ex)})
+                self._json({"error": str(ex)})
+            return
+        if path == "/api/thumb/concurrency":
+            try:
+                value = int(body.get("value", 8))
+                THUMB_GATE.set_value(value)
+                write_op_log("设置缩略图并发数", {"value": THUMB_GATE.get_value()})
+                self._json({"ok": True, "value": THUMB_GATE.get_value(),
+                            "max": THUMB_MAX_WORKERS})
+            except Exception as ex:
                 self._json({"error": str(ex)})
             return
         if path == "/api/cache/clear":
