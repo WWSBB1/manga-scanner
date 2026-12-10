@@ -2210,6 +2210,24 @@ input[type=text]{width:100%}
 button{cursor:pointer;background:#1976d2;color:#fff;border:none;padding:8px 16px}
 button:disabled{opacity:.5}
 button.outline{background:#fff;color:#1976d2;border:1px solid #1976d2}
+/* 自定义轻量下拉: 避免手机浏览器把 select 弹成全屏选择框 */
+.ui-select{display:inline-flex;position:relative;align-items:stretch;min-width:0}
+.ui-select>select{position:absolute;width:1px;height:1px;opacity:0;
+  pointer-events:none;left:-9999px;top:0}
+.ui-select-btn{display:flex;align-items:center;justify-content:space-between;gap:4px;
+  min-height:26px;padding:4px 20px 4px 8px;font-size:12px;line-height:1.2;
+  color:#333;background:#fff;border:1px solid #ddd;border-radius:6px;
+  white-space:nowrap;cursor:pointer;user-select:none}
+.ui-select-btn::after{content:'▾';position:absolute;right:6px;top:50%;
+  transform:translateY(-50%);font-size:10px;color:#888;pointer-events:none}
+.ui-select-menu{position:fixed;z-index:1200;min-width:80px;max-width:min(92vw,360px);
+  max-height:52vh;overflow-y:auto;background:#fff;border:1px solid #ddd;
+  border-radius:6px;box-shadow:0 6px 20px rgba(0,0,0,.18);padding:4px;display:none}
+.ui-select-menu div{padding:7px 9px;font-size:13px;line-height:1.3;border-radius:4px;
+  color:#333;cursor:pointer;word-break:break-all}
+.ui-select-menu div.sel{background:#1976d2;color:#fff}
+.ui-select-menu div:active{background:#e3f2fd;color:#1976d2}
+.ui-select-menu div.sel:active{background:#1565c0;color:#fff}
 .rd-pager{display:flex;align-items:center;justify-content:space-between;gap:6px;
   flex-wrap:nowrap;width:100%;min-width:0;margin-top:8px}
 .rd-more{overflow:hidden;padding-bottom:2px}
@@ -2332,6 +2350,21 @@ checkbox-row{display:block;margin:4px 0}
 .rd-chip.on .rd-del:hover,.rd-chip.on .rd-del:active{background:#fff;color:#d32f2f}
 .rd-chip.fav::before{content:'★';color:#f9a825;margin-right:4px}
 .rd-chip.on.fav::before{color:#fff}
+.rd-combo-title{font-size:13px;color:#555;cursor:pointer;word-break:break-all}
+.rd-combo-count{font-size:11px;color:#888;margin-left:6px}
+.rd-combo-row{border-bottom:1px solid #ddd;background:#fff}
+.rd-combo-head{display:flex;align-items:center;gap:8px;padding:8px 10px;
+  border-bottom:1px solid #f0f0f0}
+.rd-combo-head .rd-combo-title{flex:1;font-weight:bold}
+.rd-combo-strip{display:flex;gap:6px;overflow-x:auto;padding:8px;
+  -webkit-overflow-scrolling:touch;min-height:150px}
+.rd-combo-strip .rd-combo-card{flex:0 0 104px;width:104px;cursor:pointer}
+.rd-combo-strip img{width:104px;height:140px;object-fit:cover;background:#eee;
+  border-radius:3px;display:block}
+.rd-combo-strip .rd-combo-name{font-size:11px;line-height:1.3;color:#555;
+  margin-top:3px;display:-webkit-box;-webkit-line-clamp:2;
+  -webkit-box-orient:vertical;overflow:hidden;word-break:break-all}
+.rd-combo-empty{font-size:12px;color:#999;padding:12px}
 .rd-grid{display:grid;gap:2px;grid-template-columns:repeat(2,1fr);margin:0 -12px;background:#000}
 .rd-card{background:#fff;border-radius:0;overflow:hidden;box-shadow:none;
   cursor:pointer;position:relative}
@@ -2441,7 +2474,12 @@ body.rd-open .nav{display:none}
 <div id="page-read" class="page">
 <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
   <h2 style="margin:0">📖 阅读</h2>
-  <button id="settings-fab" onclick="toggleSettings()" title="设置">⚙</button>
+  <div style="display:flex;align-items:center;gap:8px">
+    <button type="button" class="outline" id="rd-del-mode-btn"
+            onclick="rdToggleDeleteMode()" title="删除模式"
+            style="padding:5px 9px;font-size:12px;color:#d32f2f;border-color:#d32f2f">删除模式</button>
+    <button id="settings-fab" onclick="toggleSettings()" title="设置">⚙</button>
+  </div>
 </div>
 <div class="card">
   <div class="row">
@@ -2463,6 +2501,7 @@ body.rd-open .nav{display:none}
     <label style="font-size:13px">视图
       <select id="rd-view" onchange="rdChangeView()" style="padding:4px">
         <option value="grid">网格</option>
+        <option value="favorites" hidden>收藏视图</option>
         <option value="artist">按作者</option>
         <option value="tags">按标签</option>
         <option value="parody">按原作</option>
@@ -2487,8 +2526,10 @@ body.rd-open .nav{display:none}
               onclick="rdReshuffle()" style="display:none;padding:4px 8px;font-size:12px">换一批</button>
     </label>
     <span id="rd-count" style="font-size:12px;color:#666"></span>
-    <button type="button" class="outline" id="rd-del-mode-btn"
-            onclick="rdToggleDeleteMode()" style="padding:4px 8px;font-size:12px">删除模式</button>
+    <button type="button" class="outline" id="rd-combo-save-btn"
+            onclick="rdSaveCombo()" style="padding:4px 8px;font-size:12px">收藏筛选</button>
+    <button type="button" class="outline" id="rd-combo-view-btn"
+            onclick="rdToggleComboView()" style="padding:4px 8px;font-size:12px">收藏视图</button>
   </div>
 </div>
 <div class="card">
@@ -3438,13 +3479,20 @@ function upPoll(){
     document.getElementById('up-summary').textContent=
       '上传完成: 成功 '+(r.ok||0)+' 失败 '+(r.fail||0);
     document.getElementById('up-progress-text').textContent='完成';
-    if(r.delete&&r.delete.length)showUpDeleteModal(r.delete);
-    const remaining=upConflictRemainingLocalItems();
-    if(remaining.length){
-      upDeleteItems=upDeleteItems.concat(remaining);
+    const seen=new Set(), merged=[];
+    (r.delete||[]).concat(upConflictRemainingLocalItems()).forEach(x=>{
+      if(!x||!x.path||seen.has(x.path))return;
+      seen.add(x.path);
+      merged.push(Object.assign({action:'delete_local',reason:'上传完成: 未处理冲突本地文件'},x));
+    });
+    if(merged.length){
+      merged.forEach(x=>{
+        const at=upDeleteItems.findIndex(y=>y.path===x.path);
+        if(at<0)upDeleteItems.push(x);else upDeleteItems[at]=Object.assign({},upDeleteItems[at],x);
+      });
       upConflictGroups=[];
       upRenderConflictGroups('larger');upRenderConflictGroups('conflict');upRenderList('delete');
-      showUpDeleteModal(remaining);
+      showUpDeleteModal(merged);
     }
   });
 }
@@ -3502,7 +3550,7 @@ function showPage(p){
     });
   }
   if(p==='read'){
-    rdRestoreOpts();rdRenderFavs();dirHistRender('rd');
+    rdRestoreOpts();rdRenderFavs();rdSyncComboViewButton();dirHistRender('rd');
     const key=rdDir()+'|'+(document.getElementById('rd-subdirs')?.checked?'1':'0');
     if(!rdLoaded||rdLoadedKey!==key)rdLoad();
   }
@@ -3552,8 +3600,11 @@ function rdLoadCacheStats(){fetch('/api/cache/stats?max_mb='+rdCacheMax()).then(
 const RD_FIELDS={tags:'标签',artist:'作者',group_name:'社团',parody:'原作',
   character:'角色',category:'分类',language:'语言',title:'标题'};
 let rdFavs=JSON.parse(localStorage.getItem('manga_rd_favs')||'[]');
+let rdCombos=JSON.parse(localStorage.getItem('manga_rd_combos')||'[]');
+let rdComboPreview=[], rdComboViewReq=0;
 let rdSel=[], rdItems=[], rdView=null, rdPageIdx=0, rdQuickTimer=null, rdHistoryPushed=false, rdDelTimer=null, rdManageFavs=false;
-let rdExpanded=new Set(), rdGroupPages={}, rdListPage=0, rdDirTotal=0, rdPageReq=0, rdLoaded=false, rdLoadedKey="", rdPageBeforeFilter=null;
+let rdExpanded=new Set(), rdGroupPages={}, rdListPage=0, rdDirTotal=0, rdPageReq=0, rdLoaded=false, rdLoadedKey="", rdFilterKey="";
+let rdPageByFilter=new Map();
 let rdRenderMeta=null;
 let rdViewReq=0;
 let rdRandomSeed=(()=>{try{return localStorage.getItem('manga_rd_random_seed')||'1'}catch(e){return '1'}})();
@@ -3576,13 +3627,13 @@ function rdChangeSort(){
   localStorage.setItem('manga_rd_sort',mode);
   localStorage.setItem('manga_rd_order',rdOrder());
   rdSyncSortControls();
-  rdListPage=0;rdExpanded.clear();rdGroupPages={};rdLoad()
+  rdExpanded.clear();rdGroupPages={};rdLoad()
 }
 function rdSetRandomSeed(){
   rdRandomSeed=String(Date.now())+'-'+Math.floor(Math.random()*100000);
   try{localStorage.setItem('manga_rd_random_seed',rdRandomSeed)}catch(e){}
 }
-function rdReshuffle(){rdSetRandomSeed();rdListPage=0;rdExpanded.clear();rdGroupPages={};rdLoad()}
+function rdReshuffle(){rdSetRandomSeed();rdExpanded.clear();rdGroupPages={};rdLoad()}
 let rdDeleteMode=false, rdPicked=new Set(), rdDeleteId='';
 function rdPickKey(it){return String((it&&(it.open_name||it.name))||'')}
 function rdSyncDeleteBar(){
@@ -3657,7 +3708,7 @@ function rdSortItems(){rdItems.sort(rdItemCmp)}
 function rdViewMode(){const v=localStorage.getItem('manga_rd_view')||'grid';
   return document.getElementById('rd-view')&&v!=='grid'?v:'grid'}
 function rdChangeView(){const v=document.getElementById('rd-view').value;
-  localStorage.setItem('manga_rd_view',v);rdExpanded.clear();rdGroupPages={};rdListPage=0;rdLoad()}
+  localStorage.setItem('manga_rd_view',v);rdExpanded.clear();rdGroupPages={};rdLoad()}
 function rdNatural(a,b){const re=/(\d+)/g,A=String(a).split(re),B=String(b).split(re);
   for(let i=0;i<Math.min(A.length,B.length);i++){
     const x=A[i],y=B[i];
@@ -3763,6 +3814,7 @@ function rdFillThumbs(root){let k=0;let timer=null;
   }next()}
 function rdRenderView(){const v=rdViewMode();
   const grid=document.getElementById('rd-grid');
+  if(v==='favorites'){rdRenderFavorites();return}
   if(v==='grid'){grid.classList.add('rd-grid');grid.classList.remove('rd-group-list');
     rdRenderGrid();return}
   rdRenderGroups()}
@@ -3830,7 +3882,111 @@ function dirHistPick(enc){const v=decodeURIComponent(enc);
 }
 function rdRefresh(){rdSaveOpts();rdDirHistPush(rdDir());rdLoad(true)}
 function rdSaveFavs(){localStorage.setItem('manga_rd_favs',JSON.stringify(rdFavs))}
+function rdSaveCombos(){localStorage.setItem('manga_rd_combos',JSON.stringify(rdCombos))}
 function rdChipKey(f,v){return f+'\u0001'+v}
+function rdComboTypeLabel(c){
+  return (c.conditions||[]).map(x=>
+    (RD_FIELDS[x.field]||x.field)+' '+({'contains':'含','eq':'等于','ne':'不等于',
+      'not_contains':'不含','empty':'为空','not_empty':'不为空'}[x.op]||x.op)+
+    (x.op==='empty'||x.op==='not_empty'?'':' '+x.value)).join('、');
+}
+function rdSaveCombo(){
+  const conds=rdConditions();
+  if(!conds.length){alert('当前没有筛选条件');return}
+  const name=rdComboTypeLabel({conditions:conds});
+  const join=(document.getElementById('rd-join')?.value)||'and';
+  if(rdCombos.some(c=>c.name===name&&c.join===join)){
+    alert('这个筛选组合已经收藏过了');return;
+  }
+  rdCombos.push({name:name,conditions:conds,join:join});
+  rdSaveCombos();
+  if(rdViewMode()==='favorites')rdRenderFavorites();
+}
+function rdDelCombo(e,i){
+  e.stopPropagation();
+  const c=rdCombos[i];if(!c)return;
+  if(!confirm('删除收藏组合：'+c.name+'？'))return;
+  rdCombos.splice(i,1);rdSaveCombos();
+  if(rdViewMode()==='favorites')rdRenderFavorites();
+}
+function rdApplyCombo(i){
+  const c=rdCombos[i];if(!c)return;
+  rdSel=[];rdRenderFavs();
+  document.querySelectorAll('#rd-conds .cond').forEach(el=>el.remove());
+  const q=document.getElementById('rd-quick');if(q)q.value='';
+  const join=document.getElementById('rd-join');if(join)join.value=c.join||'and';
+  (c.conditions||[]).forEach(x=>rdAddCondRow(x.field,x.op,x.value));
+  const view=document.getElementById('rd-view');if(view){view.value='grid';localStorage.setItem('manga_rd_view','grid')}
+  rdSyncComboViewButton();rdSyncSortControls();rdLoad();
+}
+function rdSyncComboViewButton(){
+  const view=document.getElementById('rd-view');
+  const b=document.getElementById('rd-combo-view-btn');
+  const save=document.getElementById('rd-combo-save-btn');
+  if(!view||!b)return;
+  const fav=view.value==='favorites';
+  b.textContent=fav?'返回网格':'收藏视图';
+  if(save)save.style.display=fav?'none':'';
+}
+function rdToggleComboView(){
+  const view=document.getElementById('rd-view');if(!view)return;
+  view.value=(view.value==='favorites'?'grid':'favorites');
+  localStorage.setItem('manga_rd_view',view.value);
+  rdSyncComboViewButton();
+  rdExpanded.clear();rdGroupPages={};rdLoad();
+}
+function rdOpenComboPreview(ci,i){
+  const items=rdComboPreview[ci]||[];
+  if(!items[i])return;
+  rdItems=items;rdOpen(i);
+}
+function rdRenderFavorites(){
+  const grid=document.getElementById('rd-grid');if(!grid)return;
+  grid.classList.remove('rd-grid','rd-group-list');grid.style.gridTemplateColumns='';
+  const req=++rdComboViewReq;
+  if(!rdCombos.length){
+    grid.innerHTML='<div class="rd-combo-empty">还没有收藏组合。先筛出一批漫画，再点顶部“收藏筛选”。</div>';
+    const more=document.getElementById('rd-more');if(more)more.innerHTML='';
+    return;
+  }
+  grid.innerHTML=rdCombos.map((c,i)=>
+    '<div class="rd-combo-row" id="rd-combo-row-'+i+'">'+
+      '<div class="rd-combo-head">'+
+        '<span class="rd-combo-title" title="'+esc(rdComboTypeLabel(c))+'">'+esc(c.name)+'</span>'+
+        '<span class="rd-combo-count" id="rd-combo-count-'+i+'"></span>'+
+        '<button type="button" class="outline" onclick="rdApplyCombo('+i+')">应用</button>'+
+        '<button type="button" class="outline" onclick="rdDelCombo(event,'+i+')">删除</button>'+
+      '</div><div class="rd-combo-strip" id="rd-combo-strip-'+i+'">'+
+        '<span class="rd-combo-empty">加载预览…</span>'+
+      '</div></div>').join('');
+  rdCombos.forEach((c,i)=>{
+    const body={src_dir:rdDir(),conditions:c.conditions||[],join:c.join||'and',
+      subdirs:!!document.getElementById('rd-subdirs')?.checked,
+      force:false,view:'grid',sort:'date',order:'desc',page:0,
+      expanded:[],group_pages:{}};
+    fetch('/api/reader/view',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify(body)}).then(r=>r.json()).then(d=>{
+        if(req!==rdComboViewReq)return;
+        const items=(d&&d.items)||[];
+        rdComboPreview[i]=items;
+        const strip=document.getElementById('rd-combo-strip-'+i);
+        const count=document.getElementById('rd-combo-count-'+i);
+        if(count)count.textContent='共 '+((d&&d.total)||items.length)+' 本';
+        if(!strip)return;
+        strip.innerHTML=items.length?items.map((it,j)=>
+          '<div class="rd-combo-card" onclick="rdOpenComboPreview('+i+','+j+')">'+
+            '<img alt="" data-name="'+esc(it.open_name||it.name)+'" data-size="'+it.size+'">'+
+            '<div class="rd-combo-name">'+esc(it.title_original||it.title||it.name)+'</div>'+
+          '</div>').join(''):'<span class="rd-combo-empty">没有符合条件的漫画</span>';
+        rdFillThumbs(strip);
+      }).catch(()=>{
+        if(req!==rdComboViewReq)return;
+        const strip=document.getElementById('rd-combo-strip-'+i);
+        if(strip)strip.innerHTML='<span class="rd-combo-empty">预览加载失败</span>';
+      });
+  });
+  const more=document.getElementById('rd-more');if(more)more.innerHTML='';
+}
 function rdRenderFavs(){
   const box=document.getElementById('rd-favs');
   box.innerHTML=rdFavs.length?rdFavs.map((f,i)=>{
@@ -3904,16 +4060,35 @@ function rdQuickKey(e){
   document.getElementById('rd-quick').value='';
   rdRenderFavs();rdLoad();
 }
-function rdApplyFilterPage(){
-  if(rdPageBeforeFilter===null)rdPageBeforeFilter=rdListPage;
-  rdListPage=0;rdExpanded.clear();rdGroupPages={};
+function rdFilterStateKey(){
+  return JSON.stringify({
+    dir:rdDir(),
+    subdirs:!!document.getElementById('rd-subdirs')?.checked,
+    join:(document.getElementById('rd-join')?.value)||'and',
+    conds:rdConditions(),
+    view:rdViewMode(),
+    sort:rdSortMode(),
+    order:rdOrder(),
+    seed:rdSortMode()==='random'?rdRandomSeed:''
+  });
 }
-function rdMaybeRestorePage(){
-  if(rdPageBeforeFilter===null)return;
-  if(rdConditions().length)return;
-  rdListPage=rdPageBeforeFilter;rdPageBeforeFilter=null;
-  rdExpanded.clear();rdGroupPages={};
+function rdSyncPageKey(){
+  const key=rdFilterStateKey();
+  if(key!==rdFilterKey){
+    if(rdFilterKey)rdPageByFilter.set(rdFilterKey,rdListPage);
+    rdListPage=rdPageByFilter.has(key)?rdPageByFilter.get(key):0;
+    rdExpanded.clear();rdGroupPages={};
+    rdFilterKey=key;
+  }else if(rdFilterKey){
+    rdPageByFilter.set(rdFilterKey,rdListPage);
+  }
+  if(rdPageByFilter.size>300){
+    const first=rdPageByFilter.keys().next().value;
+    if(first!==rdFilterKey)rdPageByFilter.delete(first);
+  }
 }
+function rdApplyFilterPage(){rdSyncPageKey()}
+function rdMaybeRestorePage(){rdSyncPageKey()}
 function rdRemoveCond(id){const el=document.getElementById(id);if(el)el.remove();rdMaybeRestorePage();rdLoad()}
 let rdCondTimer=null;
 function rdCondInput(){if(rdCondTimer)clearTimeout(rdCondTimer);rdCondTimer=setTimeout(()=>{rdApplyFilterPage();rdLoad()},250)}
@@ -3931,6 +4106,8 @@ function rdAddCondRow(field,op,value){
     '</select><input type="text" class="c-val" placeholder="值" oninput="rdCondInput()">'+
     '<button class="del" onclick="rdRemoveCond(\''+id+'\')">×</button>';
   box.appendChild(div);
+  uiSelectRefs(div);
+  uiSelectRefs(div);
   if(field)div.querySelector('.c-field').value=field;
   if(op)div.querySelector('.c-op').value=op;
   if(value)div.querySelector('.c-val').value=value;
@@ -3960,6 +4137,7 @@ function rdViewReqBody(force){
     page:rdListPage,expanded:[...rdExpanded],group_pages:rdGroupPages};
 }
 function rdLoad(force,quiet){
+  rdSyncPageKey();
   const req=++rdViewReq;
   const grid=document.getElementById('rd-grid');
   fetch('/api/reader/view',{method:'POST',headers:{'Content-Type':'application/json'},
@@ -3983,7 +4161,7 @@ function rdTurn(d){
   const max=(rdRenderMeta&&rdRenderMeta.pages)?rdRenderMeta.pages:1;
   const np=Math.max(0,Math.min(rdListPage+d,max-1));
   if(np===rdListPage)return;
-  rdListPage=np;rdExpanded.clear();rdGroupPages={};
+  rdListPage=np;if(rdFilterKey)rdPageByFilter.set(rdFilterKey,rdListPage);rdExpanded.clear();rdGroupPages={};
   rdLoad(false,true);
   window.scrollTo({top:document.getElementById('rd-grid').offsetTop,behavior:'instant'});
 }
@@ -4034,7 +4212,7 @@ function rdTurnTo(i){
   const max=(rdRenderMeta&&rdRenderMeta.pages)?rdRenderMeta.pages:1;
   const np=Math.max(0,Math.min(i,max-1));
   if(np===rdListPage)return;
-  rdListPage=np;rdExpanded.clear();rdGroupPages={};
+  rdListPage=np;if(rdFilterKey)rdPageByFilter.set(rdFilterKey,rdListPage);rdExpanded.clear();rdGroupPages={};
   rdLoad(false,true);
   window.scrollTo({top:document.getElementById('rd-grid').offsetTop,behavior:'instant'});
 }
@@ -4043,13 +4221,15 @@ function rdOpenPagerJump(e){
   if(pop.style.display==='block'){pop.style.display='none';return}
   const total=(rdRenderMeta&&rdRenderMeta.pages)||1;
   pop.innerHTML=Array.from({length:total},(_,i)=>
-    '<div class="'+(i===rdListPage?'cur':'')+'" onclick="rdTurnTo('+i+')">'+(i+1)+'</div>').join('');
-  const r=e&&e.currentTarget?e.currentTarget.getBoundingClientRect():null;
-  pop.style.left=Math.max(4,(r?r.left:window.innerWidth/2-66))+'px';
-  pop.style.top=Math.max(4,(r?r.top-window.innerHeight*0.5:window.innerHeight*0.25))+'px';
+    '<div class="'+(i===rdListPage?'cur':'')+'" data-page="'+i+'" onclick="rdTurnTo('+i+')">'+(i+1)+'</div>').join('');
   pop.style.display='block';
+  pop.style.maxHeight=Math.max(180,Math.floor(window.innerHeight*0.55))+'px';
+  const r=e&&e.currentTarget?e.currentTarget.getBoundingClientRect():null;
+  const mw=pop.offsetWidth||132, mh=pop.offsetHeight||180;
+  pop.style.left=Math.max(6,Math.min((r?r.left:window.innerWidth/2-mw/2),window.innerWidth-mw-6))+'px';
+  pop.style.top=Math.max(6,Math.min((r?r.bottom+4:window.innerHeight/2-mh/2),window.innerHeight-mh-6))+'px';
   const cur=pop.querySelector('.cur');
-  if(cur)cur.scrollIntoView({block:'center'});
+  if(cur)pop.scrollTop=Math.max(0,cur.offsetTop-pop.clientHeight/2+cur.offsetHeight/2);
 }
 document.addEventListener('click',e=>{
   const pop=document.getElementById('rd-pager-pop');
@@ -5125,10 +5305,78 @@ function closeStatDrill(){
 }
 
 document.getElementById('rd-stage').addEventListener('scroll',rdOnScroll,{passive:true});
+uiSelectRefs(document);
 showPage('read');
 
 // ---- 工具 ----
 function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;')}
+let uiSelectMenu=null,uiSelectCurrent=null;
+function uiSelectText(el,opt){
+  if(opt&&opt.textContent!=null&&opt.textContent.trim())return opt.textContent.trim();
+  return opt?String(opt.value||''):'';
+}
+function uiSelectClose(){
+  if(uiSelectMenu&&uiSelectMenu.parentNode)uiSelectMenu.parentNode.removeChild(uiSelectMenu);
+  uiSelectMenu=null;uiSelectCurrent=null;
+}
+function uiSelectChoose(wrap,opt){
+  const sel=wrap&&wrap.querySelector('select');if(!sel||!opt)return;
+  sel.value=opt.value;
+  const btn=wrap.querySelector('.ui-select-btn');
+  if(btn)btn.textContent=uiSelectText(sel,sel.selectedOptions[0]||opt);
+  uiSelectClose();
+  sel.dispatchEvent(new Event('change',{bubbles:true}));
+  sel.dispatchEvent(new Event('input',{bubbles:true}));
+}
+function uiSelectOpen(wrap){
+  uiSelectClose();
+  const sel=wrap&&wrap.querySelector('select');if(!sel)return;
+  uiSelectCurrent=wrap;
+  const menu=document.createElement('div');menu.className='ui-select-menu';
+  const opts=[...sel.options].filter(o=>!o.hidden);
+  opts.forEach((opt,i)=>{
+    const d=document.createElement('div');
+    d.className='ui-option';d.dataset.i=String(i);
+    d.textContent=uiSelectText(sel,opt);
+    if(opt.selected||opt.value===sel.value)d.classList.add('sel');
+    menu.appendChild(d);
+  });
+  menu._wrap=wrap;menu._opts=opts;
+  document.body.appendChild(menu);uiSelectMenu=menu;
+  menu.style.display='block';
+  const r=wrap.getBoundingClientRect();
+  menu.style.left=Math.max(4,Math.min(r.left,window.innerWidth-menu.offsetWidth-4))+'px';
+  menu.style.top=Math.max(4,Math.min(r.bottom+4,window.innerHeight-menu.offsetHeight-4))+'px';
+}
+function uiSelectRefs(root){
+  (root||document).querySelectorAll('select:not([data-ui-select])').forEach(sel=>{
+    sel.setAttribute('data-ui-select','1');
+    const wrap=document.createElement('span');wrap.className='ui-select';
+    wrap.style.cssText=sel.style.cssText;
+    sel.style.cssText='';
+    sel.parentNode.insertBefore(wrap,sel);
+    wrap.appendChild(sel);
+    const btn=document.createElement('div');btn.className='ui-select-btn';
+    btn.textContent=uiSelectText(sel,sel.selectedOptions[0]);
+    wrap.appendChild(btn);
+  });
+}
+document.addEventListener('pointerdown',e=>{
+  const trigger=e.target.closest&&e.target.closest('.ui-select-btn');
+  if(trigger){
+    e.preventDefault();e.stopPropagation();
+    uiSelectOpen(trigger.parentNode);return;
+  }
+  const option=e.target.closest&&e.target.closest('.ui-select-menu .ui-option');
+  if(option&&uiSelectMenu){
+    e.preventDefault();e.stopPropagation();
+    uiSelectChoose(uiSelectMenu._wrap,uiSelectMenu._opts[parseInt(option.dataset.i,10)]);
+    return;
+  }
+  if(uiSelectMenu&&uiSelectCurrent&&!uiSelectCurrent.contains(e.target)&&
+     !uiSelectMenu.contains(e.target))uiSelectClose();
+},true);
+window.addEventListener('resize',uiSelectClose);
 function fmtSize(n){if(!n)return'';for(const u of['B','KB','MB','GB']){if(n<1024)return n.toFixed(0)+u;n/=1024}return n.toFixed(1)+'TB'}
 const cnMap={name:'文件名',path:'路径',size:'大小',image_count:'图片数',has_meta:'有元数据',error:'错误',title:'标题',title_original:'原标题',artist:'作者',group_name:'社团',parody:'原作',character:'角色',tags:'标签',category:'分类',language:'语言',translated:'翻译',page_count:'页数',source_url:'来源链接',source_gid:'来源ID',year:'年',month:'月',day:'日',format:'格式',scanned_at:'扫描时间',entry_count:'条目数',other_fields:'其它字段'};
 </script>
