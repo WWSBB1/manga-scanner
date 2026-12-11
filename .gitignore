@@ -1,0 +1,27 @@
+.gitignore
+
+__pycache__/
+*.pyc
+logs/
+.superpowers/
+CLAUDE.md
+
+# 本地数据库与运行时缓存
+manga.db
+manga.db-wal
+manga.db-shm
+manga.db.bak-*
+thumbs.db
+tmp/
+tmp_incremental_grep.txt
+
+# 非程序运行的必要文件: 不进版本库
+docs/
+test_core.py
+tools/
+
+# 本地凭据(不进版本库)
+.env
+
+# 远程漫画磁盘缓存
+manga_cache/
