@@ -227,10 +227,28 @@ def remote_note(path):
 # ================================================================ Reader 快照
 # 阅读页数据源快照: 同一目录+子目录开关只构造一次。
 # 目录/元数据变化由 invalidate_reader_snapshot() 主动失效。
+#
+# 阅读页视图缓存分层原则:
+#   1. READER_SNAPSHOTS: 最底层基础快照, 只跟目录和子目录开关有关。
+#      它保存目录里的文件和元数据关联, 不因筛选、排序、视图、分页变化重建。
+#   2. READER_FILTER_CACHE: 筛选结果缓存, key = 目录 + 子目录开关 + 条件 + and/or。
+#      相同筛选条件只筛一次; 改排序不改筛选时直接复用这一层。
+#   3. READER_SORT_CACHE: 排序结果缓存, key = 筛选 key + 排序方式 + 升降序 + 随机 seed。
+#      同一筛选下切排序只排一次并缓存; 随机排序同 seed 稳定, 换一批才清旧随机缓存。
+#   4. READER_GROUP_CACHE: 分组结果缓存, key = 排序 key + 分组字段。
+#      同一排序下切分组视图只分组一次; 网格视图不分组。
+#   5. 翻页只从已排好/已分好层切片, 不再筛选、排序、分组。
+#   6. 删除/扫描等数据变化只清受影响缓存; 阅读页删除走增量移除, 不整目录重建。
+# 详细规则放在这里, 而不是散落到 CLAUDE.md, 避免后续修改时设计漂移。
 READER_SNAPSHOTS = {}          # key -> {"items": [...], "in_dir": int, "at": float}
 READER_SNAPSHOT_LOCK = threading.RLock()
-READER_VIEW_CACHE = {}         # key -> {"items": [...], "groups": [...]}
-READER_VIEW_LOCK = threading.Lock()
+READER_VIEW_CACHE = {}         # 兼容旧 view_key -> {"items": [...], "groups": [...]}
+READER_FILTER_CACHE = {}       # 筛选结果缓存: filter_key -> items
+READER_SORT_CACHE = {}         # 排序结果缓存: sort_key -> items
+READER_GROUP_CACHE = {}        # 分组结果缓存: group_key -> groups
+READER_VIEW_LOCK = threading.RLock()
+READER_PAGE_CACHE = {}          # key -> [page entries]
+READER_PAGE_LOCK = threading.RLock()
 
 
 def _reader_paths_overlap(a, b):
@@ -299,6 +317,9 @@ def invalidate_reader_snapshot(src_dir=None):
     with READER_SNAPSHOT_LOCK:
         with READER_VIEW_LOCK:
             READER_VIEW_CACHE.clear()
+            READER_FILTER_CACHE.clear()
+            READER_SORT_CACHE.clear()
+            READER_GROUP_CACHE.clear()
         with READER_DIR_LOCK:
             for cached_root in list(READER_DIR_CACHE):
                 if src_dir is None or _reader_paths_overlap(cached_root, src_dir):
@@ -327,6 +348,96 @@ def invalidate_reader_snapshot(src_dir=None):
                     os.remove(path)
                 except OSError:
                     pass
+
+
+def _reader_item_paths(src_dir, it):
+    """快照项的所有可匹配路径/名字。"""
+    out = set()
+    for k in ("open_name", "name", "path", "rel"):
+        v = str((it or {}).get(k) or "").strip()
+        if not v:
+            continue
+        out.add(v)
+        out.add(os.path.basename(v.rstrip("/")))
+    if src_dir:
+        try:
+            if src_layer.is_remote(src_dir):
+                root = str(src_dir).rstrip("/")
+                for v in list(out):
+                    if v and not src_layer.is_remote(v) and not os.path.isabs(v):
+                        out.add(root + "/" + v.lstrip("/"))
+            else:
+                for v in list(out):
+                    if v and not os.path.isabs(v):
+                        out.add(os.path.join(os.path.abspath(src_dir), v))
+                        out.add(os.path.abspath(os.path.join(src_dir, v)))
+        except Exception:
+            pass
+    return {x for x in out if x}
+
+
+def remove_reader_deleted_item(full_path):
+    """从已存在的 reader 缓存里增量移除单个文件，不重建快照。"""
+    full_path = str(full_path or "").strip()
+    if not full_path:
+        return 0
+    full_norm = full_path.rstrip("/")
+    changed = 0
+    with READER_SNAPSHOT_LOCK:
+        with READER_VIEW_LOCK:
+            prepared_keys = list(READER_VIEW_CACHE)
+        for key, snap in list(READER_SNAPSHOTS.items()):
+            if not isinstance(snap, dict) or not isinstance(snap.get("items"), list):
+                continue
+            root = key.rsplit("|", 1)[0]
+            paths = {full_norm}
+            try:
+                if src_layer.is_remote(full_norm):
+                    paths.add(full_norm.rstrip("/"))
+                else:
+                    paths.add(os.path.abspath(full_norm))
+            except Exception:
+                pass
+            old = snap["items"]
+            kept = []
+            removed = 0
+            for it in old:
+                ipaths = _reader_item_paths(root, it)
+                if ipaths & paths:
+                    removed += 1
+                else:
+                    kept.append(it)
+            if removed:
+                snap["items"] = kept
+                try:
+                    snap["in_dir"] = max(0, int(snap.get("in_dir") or 0) - removed)
+                except Exception:
+                    pass
+                subdirs = key.endswith("|1")
+                _reader_snapshot_save_disk(_reader_snapshot_cache_path(root, subdirs), snap)
+                changed += removed
+        def view_hit(pkey, it):
+            try:
+                vk = json.loads(pkey)
+                root = str(vk[0]).rstrip("/") if isinstance(vk, list) and vk else os.path.dirname(full_norm)
+            except Exception:
+                root = os.path.dirname(full_norm)
+            return bool(_reader_item_paths(root, it) & paths)
+        for pkey in prepared_keys:
+            prepared = READER_VIEW_CACHE.get(pkey)
+            if not isinstance(prepared, dict):
+                continue
+            items = prepared.get("items")
+            if isinstance(items, list):
+                prepared["items"] = [it for it in items if not view_hit(pkey, it)]
+            for g in prepared.get("groups") or []:
+                if isinstance(g, dict) and isinstance(g.get("items"), list):
+                    g["items"] = [it for it in g["items"] if not view_hit(pkey, it)]
+                    try:
+                        g["count"] = len(g["items"])
+                    except Exception:
+                        pass
+    return changed
 
 
 def _reader_natural_key(s):
@@ -377,7 +488,7 @@ def _reader_match(it, cond):
 
 
 def _reader_sort_items(items, sort_mode, order):
-    sign = 1 if order == "asc" else -1
+    reverse = order != "asc"
 
     def date_key(it):
         try: y = int(it.get("year") or 0)
@@ -388,21 +499,19 @@ def _reader_sort_items(items, sort_mode, order):
         except Exception: d = 0
         return y * 10000 + m * 100 + d
 
-    def cmp(a, b):
-        if sort_mode == "date":
-            c = date_key(a) - date_key(b)
-            if c: return sign * c
-        elif sort_mode == "pages":
-            try: pa = int(a.get("page_count") or 0)
-            except Exception: pa = 0
-            try: pb = int(b.get("page_count") or 0)
-            except Exception: pb = 0
-            c = pa - pb
-            if c: return sign * c
-        ka, kb = _reader_natural_key(a.get("name")), _reader_natural_key(b.get("name"))
-        if ka != kb: return sign * (1 if ka > kb else -1)
-        return 0
-    items.sort(key=functools.cmp_to_key(cmp))
+    def page_key(it):
+        try: return int(it.get("page_count") or 0)
+        except Exception: return 0
+
+    def name_key(it):
+        return _reader_natural_key(it.get("name"))
+
+    if sort_mode == "date":
+        items.sort(key=lambda it: (date_key(it), name_key(it)), reverse=reverse)
+    elif sort_mode == "pages":
+        items.sort(key=lambda it: (page_key(it), name_key(it)), reverse=reverse)
+    else:
+        items.sort(key=name_key, reverse=reverse)
     return items
 
 
@@ -416,6 +525,96 @@ def _reader_build_base_items(src_dir, subdirs, force=False):
         return data
     items = data.get("items") or []
     return {"items": items, "in_dir": int(data.get("in_dir") or 0)}
+
+
+def _reader_pages_cache_key(src_dir, name, size=0):
+    return json.dumps([str(src_dir or "").rstrip("/"), str(name or ""),
+                       int(size or 0)], ensure_ascii=False, sort_keys=True)
+
+
+def _reader_pages_cache_path(key):
+    base = os.path.join(BASE, "manga_cache", "reader_pages")
+    h = hashlib.sha1(key.encode("utf-8")).hexdigest()[:20]
+    return os.path.join(base, h + ".json")
+
+
+def _reader_pages_cache_load(key):
+    with READER_PAGE_LOCK:
+        got = READER_PAGE_CACHE.get(key)
+        if isinstance(got, list):
+            return got[:]
+    path = _reader_pages_cache_path(key)
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        pages = data.get("pages") if isinstance(data, dict) else None
+        if isinstance(pages, list) and pages:
+            with READER_PAGE_LOCK:
+                READER_PAGE_CACHE[key] = pages
+            return pages[:]
+    except Exception:
+        pass
+    return None
+
+
+def _reader_pages_cache_save(key, pages):
+    if not isinstance(pages, list) or not pages:
+        return
+    with READER_PAGE_LOCK:
+        READER_PAGE_CACHE[key] = pages[:]
+    path = _reader_pages_cache_path(key)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"key": key, "pages": pages}, f, ensure_ascii=False)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def _reader_pages_key_matches(key, full_path):
+    try:
+        parts = json.loads(key)
+        root, rel = str(parts[0] or ""), str(parts[1] or "")
+        cand = reader_full_path(root, rel).rstrip("/")
+        full = str(full_path or "").rstrip("/")
+        if cand and cand == full:
+            return True
+        if not src_layer.is_remote(full) and not src_layer.is_remote(cand):
+            return os.path.abspath(cand) == os.path.abspath(full)
+    except Exception:
+        pass
+    return False
+
+
+def remove_reader_pages_cache(full_path):
+    full = str(full_path or "").strip()
+    if not full:
+        return
+    with READER_PAGE_LOCK:
+        for key in list(READER_PAGE_CACHE):
+            if _reader_pages_key_matches(key, full):
+                READER_PAGE_CACHE.pop(key, None)
+                try: os.remove(_reader_pages_cache_path(key))
+                except OSError: pass
+    base = os.path.join(BASE, "manga_cache", "reader_pages")
+    try:
+        names = os.listdir(base)
+    except Exception:
+        return
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        path = os.path.join(base, name)
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            key = str((data or {}).get("key") or "")
+            if key and _reader_pages_key_matches(key, full):
+                os.remove(path)
+        except Exception:
+            pass
 
 
 def _reader_snapshot_cache_path(src_dir, subdirs):
@@ -664,6 +863,7 @@ def remove_dir_listing_entry(full_path):
         full_path = str(full_path or "").strip()
         if not full_path:
             return None
+        remove_reader_pages_cache(full_path)
         if src_layer.is_remote(full_path):
             root, name = os.path.split(full_path)
             root = root.rstrip("/")
@@ -1152,6 +1352,7 @@ class API:
                         removed = remove_dir_listing_entry(full)
                         if removed:
                             roots.append(removed)
+                        remove_reader_deleted_item(full)
                         ok += 1
                         results.append([full, "ok", "已删除"])
                         log("已删除: " + full)
@@ -1160,10 +1361,7 @@ class API:
                         results.append([full, "fail", str(ex)[:200]])
                         log("删除失败: " + full + " " + str(ex)[:200])
                     w["progress"]["done"] += 1
-                for root in dict.fromkeys(roots):
-                    refresh_reader_snapshot(root)
-                if ok and not roots:
-                    invalidate_reader_snapshot()
+                # 阅读页缓存已经逐项增量移除, 这里不再整目录重建。
                 w["result"] = {"ok": ok, "fail": fail, "results": results}
                 write_op_log("阅读页删除漫画", {"delete_id": uid, "ok": ok,
                                           "fail": fail, "paths": paths})
@@ -1373,10 +1571,7 @@ class API:
     def reader_view(src_dir, conditions, join, subdirs, force, view, sort,
                     order, page, expanded_labels=None, group_pages=None,
                     seed=None):
-        """阅读页统一视图接口: 后端筛选/排序/分组/分页。
-
-        视图结果也缓存: 同条件/排序/视图只处理一次, 翻页只切片。
-        """
+        """阅读页统一视图接口: 筛选/排序/分组分层缓存, 翻页只切片。"""
         try:
             if not src_dir or not dir_usable(src_dir):
                 return {"error": "请填有效的漫画目录(本地路径或 WebDAV 远程路径)"}
@@ -1385,43 +1580,69 @@ class API:
                 return snap
 
             sort_mode = sort or "date"
+            order_key = order or "desc"
             seed_key = str(seed or "") if sort_mode == "random" else ""
-            view_key = json.dumps(
-                [src_dir.rstrip("/"), bool(subdirs), conditions or [], join,
-                 view, sort_mode, order or "desc", seed_key],
-                ensure_ascii=False, sort_keys=True)
-            if sort_mode == "random":
-                with READER_VIEW_LOCK:
-                    for key in list(READER_VIEW_CACHE):
-                        try:
-                            if json.loads(key)[5] == "random" and key != view_key:
-                                READER_VIEW_CACHE.pop(key, None)
-                        except Exception:
-                            pass
+            root = src_dir.rstrip("/")
+            filter_key = json.dumps([root, bool(subdirs), conditions or [], join],
+                                    ensure_ascii=False, sort_keys=True)
+            sort_key = json.dumps([filter_key, sort_mode, order_key, seed_key],
+                                  ensure_ascii=False, sort_keys=True)
+            group_key = json.dumps([sort_key, view], ensure_ascii=False, sort_keys=True)
+            view_key = group_key
             if force:
                 with READER_VIEW_LOCK:
-                    READER_VIEW_CACHE.pop(view_key, None)
+                    for k in list(READER_VIEW_CACHE):
+                        try:
+                            if json.loads(k)[0] == root:
+                                READER_VIEW_CACHE.pop(k, None)
+                        except Exception:
+                            pass
+                    for cache in (READER_FILTER_CACHE, READER_SORT_CACHE, READER_GROUP_CACHE):
+                        for k in list(cache):
+                            if k == filter_key or k.startswith(filter_key) or k.startswith(sort_key):
+                                cache.pop(k, None)
+
+            conds = [c for c in (conditions or [])
+                     if (str((c or {}).get("value") or "").strip()
+                         or (c or {}).get("op") in ("empty", "not_empty"))]
             with READER_VIEW_LOCK:
-                prepared = READER_VIEW_CACHE.get(view_key)
-            if prepared is None:
-                items = [dict(x) for x in snap["items"]]
-                conds = [c for c in (conditions or [])
-                         if (str((c or {}).get("value") or "").strip()
-                             or (c or {}).get("op") in ("empty", "not_empty"))]
+                filtered = READER_FILTER_CACHE.get(filter_key)
+            if filtered is None:
+                filtered = [dict(x) for x in snap["items"]]
                 if conds:
-                    items = [it for it in items if (
+                    filtered = [it for it in filtered if (
                         all(_reader_match(it, c) for c in conds) if join == "and"
                         else any(_reader_match(it, c) for c in conds))]
+                with READER_VIEW_LOCK:
+                    READER_FILTER_CACHE[filter_key] = filtered
+
+            with READER_VIEW_LOCK:
+                sorted_items = READER_SORT_CACHE.get(sort_key)
+            if sorted_items is None:
+                sorted_items = [dict(x) for x in filtered]
                 if sort_mode == "random":
-                    random.Random(seed_key).shuffle(items)
+                    random.Random(seed_key).shuffle(sorted_items)
                 else:
-                    _reader_sort_items(items, sort_mode, order or "desc")
-                for idx, it in enumerate(items):
+                    _reader_sort_items(sorted_items, sort_mode, order_key)
+                for idx, it in enumerate(sorted_items):
                     it["_idx"] = idx
-                prepared = {"items": items}
-                if view != "grid":
+                with READER_VIEW_LOCK:
+                    if sort_mode == "random":
+                        for k in list(READER_SORT_CACHE):
+                            try:
+                                if json.loads(json.loads(k)[0])[2] == "random":
+                                    READER_SORT_CACHE.pop(k, None)
+                            except Exception:
+                                pass
+                    READER_SORT_CACHE[sort_key] = sorted_items
+
+            groups = None
+            if view != "grid":
+                with READER_VIEW_LOCK:
+                    groups = READER_GROUP_CACHE.get(group_key)
+                if groups is None:
                     groups_map = {}
-                    for it in items:
+                    for it in sorted_items:
                         vals = _reader_split(it.get(view), view)
                         for label in (vals or ["未分类"]):
                             groups_map.setdefault(label, []).append(it)
@@ -1432,26 +1653,23 @@ class API:
                         1 if g["label"] == "未分类" else 0,
                         -g["count"],
                         _reader_natural_key(g["label"])))
-                    prepared["groups"] = groups
-                with READER_VIEW_LOCK:
-                    READER_VIEW_CACHE[view_key] = prepared
+                    with READER_VIEW_LOCK:
+                        READER_GROUP_CACHE[group_key] = groups
 
-            items = prepared["items"]
             page = max(0, int(page or 0))
             page_size = 30
-            result = {"in_dir": snap["in_dir"], "total": len(items), "page": page}
-            result["delete_all_key"] = view_key
+            result = {"in_dir": snap["in_dir"], "total": len(sorted_items), "page": page,
+                      "delete_all_key": view_key}
 
             if view == "grid":
-                pages = max(1, (len(items) + page_size - 1) // page_size)
+                pages = max(1, (len(sorted_items) + page_size - 1) // page_size)
                 page = min(page, pages - 1)
                 start = page * page_size
                 result.update({"mode": "grid", "page": page, "pages": pages,
-                               "count": min(page_size, max(0, len(items)-start)),
-                               "items": items[start:start + page_size]})
+                               "count": min(page_size, max(0, len(sorted_items) - start)),
+                               "items": sorted_items[start:start + page_size]})
                 return result
 
-            groups = prepared.get("groups") or []
             pages = max(1, (len(groups) + page_size - 1) // page_size)
             page = min(page, pages - 1)
             start = page * page_size
@@ -1643,6 +1861,12 @@ class API:
                 write_api_log("READER_PAGES_ERROR", {"reason": "参数错误"})
                 return {"error": "参数错误"}
             name = rel
+            cache_key = _reader_pages_cache_key(src_dir, name, size)
+            cached = _reader_pages_cache_load(cache_key)
+            if cached:
+                write_api_log("READER_PAGES_CACHE", {"name": name, "count": len(cached),
+                                                    "elapsed": round(time.time()-started, 3)})
+                return {"name": name, "pages": cached, "count": len(cached)}
             source = src_layer.get_source(src_dir)
             fp = reader.open_manga(source, name, size=size, root=src_dir)
             if not fp:
@@ -1652,6 +1876,7 @@ class API:
             if not pages:
                 write_api_log("READER_PAGES_ERROR", {"reason": "没有图片", "name": name})
                 return {"error": "不是可阅读的 zip, 或里面没有图片"}
+            _reader_pages_cache_save(cache_key, pages)
             write_api_log("READER_PAGES_OK", {"name": name, "count": len(pages),
                                               "first": pages[0],
                                               "elapsed": round(time.time()-started, 3)})
@@ -2332,19 +2557,32 @@ checkbox-row{display:block;margin:4px 0}
 .md-group b{font-size:12px;color:#888;display:block;margin-bottom:4px}
 
 /* 阅读首页 */
-.rd-fav{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0}
-.rd-chip{display:inline-flex;align-items:center;gap:2px;font-size:13px;
-  padding:3px 3px 3px 10px;border-radius:16px;border:1px solid #ddd;
-  background:#fff;color:#555;cursor:pointer;white-space:nowrap}
+#page-read>.card{padding:5px 8px;margin-bottom:4px}
+#page-read .row{margin-bottom:2px;gap:4px;flex-wrap:nowrap;align-items:center}
+#page-read input,#page-read select,#page-read button{padding:3px 5px;font-size:11px}
+#page-read input[type=text]{padding:4px 6px}
+#page-read label{font-size:11px;display:inline-flex!important;flex-direction:row!important;
+  align-items:center!important;gap:3px!important;white-space:nowrap!important;flex:0 0 auto}
+#page-read label>.ui-select{display:inline-flex!important;flex:0 0 auto!important;vertical-align:middle}
+#page-read>.card:first-of-type .row{align-items:center;flex-wrap:nowrap}
+#page-read>div:nth-child(3)>div:nth-child(1){margin-bottom:0!important;line-height:1!important;min-height:0!important;gap:2px!important}
+#page-read>div:nth-child(3)>div:nth-child(1) .ui-select-btn{min-height:18px;padding:1px 16px 1px 5px;font-size:11px}
+.ui-select-btn{min-height:22px;padding:2px 18px 2px 6px;font-size:11px;line-height:1.2}
+#page-read #rd-count{display:inline-block;max-width:42vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px}
+.rd-del{width:24px!important;height:24px!important;font-size:16px!important}
+.rd-fav{display:flex;flex-wrap:wrap;gap:4px;margin:4px 0}
+.rd-chip{display:inline-flex;align-items:center;gap:3px;font-size:12px;
+  padding:2px 3px 2px 9px;border-radius:13px;border:1px solid #ddd;
+  background:#fff;color:#555;cursor:pointer;white-space:nowrap;line-height:1.5}
 .rd-chip.on{background:#1976d2;color:#fff;border-color:#1976d2}
 .rd-chip .rd-label{cursor:pointer}
 .rd-chip .rd-del{display:inline-flex;align-items:center;justify-content:center;
-  width:28px;height:28px;margin-left:2px;border-radius:50%;
-  font-size:17px;line-height:1;color:#999;background:transparent;
+  width:24px;height:24px;margin-left:2px;border-radius:50%;
+  font-size:16px;line-height:1;color:#999;background:transparent;
   border:none;padding:0;cursor:pointer;touch-action:manipulation}
 .rd-chip .rd-del:hover,.rd-chip .rd-del:active{background:#ffebee;color:#d32f2f}
-.rd-chip .rd-del.confirm{width:auto;border-radius:14px;padding:0 9px;
-  background:#d32f2f;color:#fff;font-size:12px;font-weight:bold}
+.rd-chip .rd-del.confirm{width:auto;border-radius:10px;padding:0 6px;
+  background:#d32f2f;color:#fff;font-size:10px;font-weight:bold}
 .rd-chip .rd-del.confirm:hover,.rd-chip .rd-del.confirm:active{background:#b71c1c;color:#fff}
 .rd-chip.on .rd-del{color:#fff}
 .rd-chip.on .rd-del:hover,.rd-chip.on .rd-del:active{background:#fff;color:#d32f2f}
@@ -2472,8 +2710,8 @@ body.rd-open .nav{display:none}
 
 <!-- ===== 阅读首页 ===== -->
 <div id="page-read" class="page">
-<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
-  <h2 style="margin:0">📖 阅读</h2>
+<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px">
+  <h2 style="margin:0;font-size:16px">📖 阅读</h2>
   <div style="display:flex;align-items:center;gap:8px">
     <button type="button" class="outline" id="rd-del-mode-btn"
             onclick="rdToggleDeleteMode()" title="删除模式"
@@ -2487,18 +2725,18 @@ body.rd-open .nav{display:none}
     <button class="outline" onclick="dirHistToggle('rd')" style="flex:0 0 auto;padding:6px 8px">历史</button>
   </div>
   <div id="rd-dir-hist-box" class="rd-hist-pop" style="display:none"></div>
-  <div class="row" style="font-size:13px;align-items:center">
+  <div class="row" style="font-size:12px;align-items:center">
     <label><input type="checkbox" id="rd-subdirs" onchange="rdSaveOpts();rdLoad()"> 显示子文件夹</label>
   </div>
   <div class="row">
-    <label style="font-size:13px">每行
+    <label style="font-size:12px">每行
       <select id="rd-cols" onchange="rdApplyCols()" style="padding:4px">
         <option value="2">2 本</option>
         <option value="3">3 本</option>
         <option value="4">4 本</option>
       </select>
     </label>
-    <label style="font-size:13px">视图
+    <label style="font-size:12px">视图
       <select id="rd-view" onchange="rdChangeView()" style="padding:4px">
         <option value="grid">网格</option>
         <option value="favorites" hidden>收藏视图</option>
@@ -2511,7 +2749,7 @@ body.rd-open .nav{display:none}
         <option value="language">按语言</option>
       </select>
     </label>
-    <label style="font-size:13px">排序
+    <label style="font-size:12px">排序
       <select id="rd-sort" onchange="rdChangeSort()" style="padding:4px">
         <option value="date">上传时间</option>
         <option value="name">名称</option>
@@ -2525,16 +2763,20 @@ body.rd-open .nav{display:none}
       <button type="button" class="outline" id="rd-shuffle-btn"
               onclick="rdReshuffle()" style="display:none;padding:4px 8px;font-size:12px">换一批</button>
     </label>
-    <span id="rd-count" style="font-size:12px;color:#666"></span>
-    <button type="button" class="outline" id="rd-combo-save-btn"
-            onclick="rdSaveCombo()" style="padding:4px 8px;font-size:12px">收藏筛选</button>
-    <button type="button" class="outline" id="rd-combo-view-btn"
-            onclick="rdToggleComboView()" style="padding:4px 8px;font-size:12px">收藏视图</button>
+  </div>
+  <div class="row" style="justify-content:space-between;margin-top:2px">
+    <span id="rd-count" style="font-size:11px;color:#666;max-width:55%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></span>
+    <span style="display:inline-flex;gap:4px;flex:0 0 auto">
+      <button type="button" class="outline" id="rd-combo-save-btn"
+              onclick="rdSaveCombo()" style="padding:3px 6px;font-size:11px">收藏筛选</button>
+      <button type="button" class="outline" id="rd-combo-view-btn"
+              onclick="rdToggleComboView()" style="padding:3px 6px;font-size:11px">收藏视图</button>
+    </span>
   </div>
 </div>
 <div class="card">
-  <div class="row" style="justify-content:space-between;margin-bottom:4px">
-    <b>筛选</b>
+  <div class="row" style="justify-content:space-between;margin-bottom:0;line-height:1">
+    <b style="font-size:12px">筛选</b>
     <select id="rd-join" onchange="rdSaveOpts()" style="font-size:13px;padding:5px">
       <option value="and">满足全部</option>
       <option value="or">满足任一</option>
@@ -3479,11 +3721,25 @@ function upPoll(){
     document.getElementById('up-summary').textContent=
       '上传完成: 成功 '+(r.ok||0)+' 失败 '+(r.fail||0);
     document.getElementById('up-progress-text').textContent='完成';
+    // 普通上传成功项: 远端已有副本, 本地文件也应进入待删除确认。
+    const okPaths=new Set((r.results||[]).filter(x=>Array.isArray(x)&&x[1]==='ok')
+      .map(x=>String(x[0])));
+    const uploaded=[];
+    okPaths.forEach(p=>{
+      const it=(upUploadItems||[]).find(x=>x.path===p);
+      if(!it)return;
+      uploaded.push(Object.assign({},it,{
+        action:'delete_local',
+        reason:'上传完成: 本地副本可删除',
+        name:it.name||String(p).split('/').pop()
+      }));
+    });
+    if(uploaded.length)upUploadItems=upUploadItems.filter(x=>!okPaths.has(x.path));
     const seen=new Set(), merged=[];
-    (r.delete||[]).concat(upConflictRemainingLocalItems()).forEach(x=>{
+    uploaded.concat(r.delete||[]).concat(upConflictRemainingLocalItems()).forEach(x=>{
       if(!x||!x.path||seen.has(x.path))return;
       seen.add(x.path);
-      merged.push(Object.assign({action:'delete_local',reason:'上传完成: 未处理冲突本地文件'},x));
+      merged.push(Object.assign({action:'delete_local',reason:'上传完成: 本地副本可删除'},x));
     });
     if(merged.length){
       merged.forEach(x=>{
@@ -3491,7 +3747,8 @@ function upPoll(){
         if(at<0)upDeleteItems.push(x);else upDeleteItems[at]=Object.assign({},upDeleteItems[at],x);
       });
       upConflictGroups=[];
-      upRenderConflictGroups('larger');upRenderConflictGroups('conflict');upRenderList('delete');
+      upRenderConflictGroups('larger');upRenderConflictGroups('conflict');
+      upRenderList('upload');upRenderList('delete');
       showUpDeleteModal(merged);
     }
   });
@@ -3675,14 +3932,34 @@ function rdConfirmDelete(){
   if(!rdPicked.size){alert('请先选择要删除的漫画');return}
   if(!confirm('确认删除选中的 '+rdPicked.size+' 本漫画？删除后不可恢复。'))return;
   const st=document.getElementById('rd-del-status');
+  const deleting=new Set(rdPicked);
+  const restoreItems=rdItems.slice();
+  const restoreRenderMeta=rdRenderMeta?JSON.parse(JSON.stringify(rdRenderMeta)):null;
+  const drop=it=>!deleting.has(rdPickKey(it));
+  rdItems=rdItems.filter(drop);
+  if(rdRenderMeta){
+    if(Array.isArray(rdRenderMeta.items))rdRenderMeta.items=rdRenderMeta.items.filter(drop);
+    if(Array.isArray(rdRenderMeta.groups))rdRenderMeta.groups.forEach(g=>{
+      if(Array.isArray(g.items))g.items=g.items.filter(drop);
+      g.count=g.items.length;
+    });
+    if(typeof rdRenderMeta.total==='number')rdRenderMeta.total=Math.max(0,rdRenderMeta.total-deleting.size);
+  }
+  rdPicked.clear();rdSyncDeleteBar();rdRenderView();
   if(st)st.textContent='删除任务已提交，正在后台执行…';
   fetch('/api/reader/delete/start',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({src_dir:rdDir(),paths:[...rdPicked]})})
+    body:JSON.stringify({src_dir:rdDir(),paths:[...deleting]})})
     .then(r=>r.json()).then(d=>{
-      if(d.error){if(st)st.textContent=d.error;return}
+      if(d.error){
+        if(st)st.textContent=d.error;
+        rdItems=restoreItems;rdRenderMeta=restoreRenderMeta;rdRenderView();return;
+      }
       rdDeleteId=d.delete_id;
-      rdPicked.clear();rdSyncDeleteBar();rdPollDelete();
-    }).catch(e=>{if(st)st.textContent='删除提交失败: '+e});
+      rdPollDelete();
+    }).catch(e=>{
+      if(st)st.textContent='删除提交失败: '+e;
+      rdItems=restoreItems;rdRenderMeta=restoreRenderMeta;rdRenderView();
+    });
 }
 function rdPollDelete(){
   if(!rdDeleteId)return;
@@ -3694,7 +3971,8 @@ function rdPollDelete(){
     if(d.running){setTimeout(rdPollDelete,1000);return}
     const r=d.result||{};
     if(st)st.textContent='删除完成: 成功 '+(r.ok||0)+'，失败 '+(r.fail||0);
-    rdDeleteId='';rdLoad(false,true);
+    rdDeleteId='';
+    // 缓存已在后端逐项增量移除; 这里只刷新统计数字, 不强制重建列表。
   }).catch(()=>setTimeout(rdPollDelete,2000));
 }
 function rdItemCmp(a,b){const mode=rdSortMode(), sign=rdOrder()==='asc'?1:-1;
@@ -3933,7 +4211,14 @@ function rdToggleComboView(){
   view.value=(view.value==='favorites'?'grid':'favorites');
   localStorage.setItem('manga_rd_view',view.value);
   rdSyncComboViewButton();
-  rdExpanded.clear();rdGroupPages={};rdLoad();
+  rdExpanded.clear();rdGroupPages={};
+  if(view.value==='favorites'){
+    // 收藏视图完全由本地收藏组合 + 每组前10条预览构成,
+    // 不走 /api/reader/view 的 4 万条分组逻辑。
+    rdRenderFavorites();
+  }else{
+    rdLoad();
+  }
 }
 function rdOpenComboPreview(ci,i){
   const items=rdComboPreview[ci]||[];
@@ -3967,7 +4252,7 @@ function rdRenderFavorites(){
     fetch('/api/reader/view',{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify(body)}).then(r=>r.json()).then(d=>{
         if(req!==rdComboViewReq)return;
-        const items=(d&&d.items)||[];
+        const items=((d&&d.items)||[]).slice(0,10);
         rdComboPreview[i]=items;
         const strip=document.getElementById('rd-combo-strip-'+i);
         const count=document.getElementById('rd-combo-count-'+i);
@@ -4137,6 +4422,7 @@ function rdViewReqBody(force){
     page:rdListPage,expanded:[...rdExpanded],group_pages:rdGroupPages};
 }
 function rdLoad(force,quiet){
+  if(rdViewMode()==='favorites'){rdRenderFavorites();return}
   rdSyncPageKey();
   const req=++rdViewReq;
   const grid=document.getElementById('rd-grid');
@@ -4464,11 +4750,17 @@ function rdTouchEnd(e){
   const dx=e.changedTouches[0].clientX-rdTouchX;
   const dy=e.changedTouches[0].clientY-rdTouchY;
   rdTouchX=rdTouchY=null;
-  if(Math.abs(dx)<40||Math.abs(dx)<Math.abs(dy))return;  // 只认横向滑动
+  const ax=Math.abs(dx),ay=Math.abs(dy);
+  if(ax<40&&ay<40)return;
   rdSwiped=true;
-  // 右滑=上一页 (lr) / 下一页 (rl); 左滑相反
-  const forward=rdMode()==='lr'?(dx<0):(dx>0);
-  rdPage(forward?1:-1);
+  if(ax>=ay){
+    // 横向: 保持原有左右翻页逻辑
+    const forward=rdMode()==='lr'?(dx<0):(dx>0);
+    rdPage(forward?1:-1);
+  }else{
+    // 纵向: 上滑下一页, 下滑上一页
+    rdPage(dy<0?1:-1);
+  }
 }
 function rdDoClose(){
   document.getElementById('reader-modal').classList.remove('show');
@@ -5321,7 +5613,9 @@ function uiSelectClose(){
 }
 function uiSelectChoose(wrap,opt){
   const sel=wrap&&wrap.querySelector('select');if(!sel||!opt)return;
-  sel.value=opt.value;
+  const idx=[...sel.options].indexOf(opt);
+  if(idx>=0)sel.selectedIndex=idx;
+  else sel.value=opt.value;
   const btn=wrap.querySelector('.ui-select-btn');
   if(btn)btn.textContent=uiSelectText(sel,sel.selectedOptions[0]||opt);
   uiSelectClose();
@@ -5361,20 +5655,29 @@ function uiSelectRefs(root){
     wrap.appendChild(btn);
   });
 }
+let uiSelectBlockUntil=0;
 document.addEventListener('pointerdown',e=>{
+  if(uiSelectMenu){
+    if(uiSelectMenu.contains(e.target)){
+      e.preventDefault();e.stopPropagation();
+      const option=e.target.closest('.ui-option');
+      if(option)uiSelectChoose(uiSelectMenu._wrap,uiSelectMenu._opts[parseInt(option.dataset.i,10)]);
+      return;
+    }
+    if(uiSelectCurrent&&uiSelectCurrent.contains(e.target)){
+      e.preventDefault();e.stopPropagation();uiSelectClose();return;
+    }
+    e.preventDefault();e.stopPropagation();uiSelectClose();uiSelectBlockUntil=Date.now()+250;return;
+  }
+  if(Date.now()<uiSelectBlockUntil){e.preventDefault();e.stopPropagation();return}
   const trigger=e.target.closest&&e.target.closest('.ui-select-btn');
   if(trigger){
     e.preventDefault();e.stopPropagation();
     uiSelectOpen(trigger.parentNode);return;
   }
-  const option=e.target.closest&&e.target.closest('.ui-select-menu .ui-option');
-  if(option&&uiSelectMenu){
-    e.preventDefault();e.stopPropagation();
-    uiSelectChoose(uiSelectMenu._wrap,uiSelectMenu._opts[parseInt(option.dataset.i,10)]);
-    return;
-  }
-  if(uiSelectMenu&&uiSelectCurrent&&!uiSelectCurrent.contains(e.target)&&
-     !uiSelectMenu.contains(e.target))uiSelectClose();
+},true);
+document.addEventListener('click',e=>{
+  if(uiSelectMenu||Date.now()<uiSelectBlockUntil){e.preventDefault();e.stopPropagation();}
 },true);
 window.addEventListener('resize',uiSelectClose);
 function fmtSize(n){if(!n)return'';for(const u of['B','KB','MB','GB']){if(n<1024)return n.toFixed(0)+u;n/=1024}return n.toFixed(1)+'TB'}
