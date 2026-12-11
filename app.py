@@ -3226,8 +3226,8 @@ body.rd-open .nav{display:none}
   </div>
   <div class="rd-page-jump" id="rd-page-jump"></div>
   <div class="rd-stage" id="rd-stage"
-       onpointerdown="rdStagePointerDown(event)"
-       onpointerup="rdStagePointerUp(event)"></div>
+       ontouchstart="rdStageTouchStart(event)"
+       ontouchend="rdStageTouchEnd(event)"></div>
 </div>
 
 <script>
@@ -4112,9 +4112,37 @@ function rdSaveOpts(){
   }catch(e){}
   syncDirFromRead();
 }
+const RD_STATE_KEY='manga_rd_page_state';
+function rdSavePageState(){
+  const quick=document.getElementById('rd-quick');
+  const state={
+    page:rdListPage,
+    sel:rdSel,
+    quick:quick?quick.value:'',
+    field:(document.getElementById('rd-field')||{}).value||'',
+    join:(document.getElementById('rd-join')||{}).value||'and',
+    conds:[...document.querySelectorAll('#rd-conds .cond')].map(el=>({
+      field:el.querySelector('.c-field').value,
+      op:el.querySelector('.c-op').value,
+      value:el.querySelector('.c-val').value
+    })),
+    expanded:[...rdExpanded],
+    groupPages:rdGroupPages
+  };
+  try{localStorage.setItem(RD_STATE_KEY,JSON.stringify(state))}catch(e){}
+}
+function rdLoadPageState(){
+  try{
+    const st=JSON.parse(localStorage.getItem(RD_STATE_KEY)||'null');
+    if(!st||typeof st!=='object')return null;
+    return st;
+  }catch(e){return null}
+}
+
 function rdRestoreOpts(){
   const set=(id,key,def)=>{const el=document.getElementById(id);if(!el)return;
-    const v=localStorage.getItem(key);if(v!==null)el.value=v;else if(def!==undefined)el.value=def};
+    const v=localStorage.getItem(key);if(v!==null){if(el.tagName==='SELECT')uiSelectSetValue(el,v);else el.value=v}
+    else if(def!==undefined){if(el.tagName==='SELECT')uiSelectSetValue(el,def);else el.value=def}};
   set('rd-cols','manga_rd_cols','2');
   set('rd-join','manga_rd_join','and');
   set('rd-field','manga_rd_field','tags');
@@ -4130,6 +4158,21 @@ function rdRestoreOpts(){
   const sub=document.getElementById('rd-subdirs');if(sub)sub.checked=localStorage.getItem('manga_rd_subdirs')==='1';
   rdSyncSortControls();
   rdApplyCols();
+  const st=rdLoadPageState();
+  if(st){
+    if(Array.isArray(st.sel))rdSel=st.sel;
+    const quick=document.getElementById('rd-quick');if(quick)quick.value=st.quick||'';
+    const field=document.getElementById('rd-field');if(field&&st.field)field.value=st.field;
+    const join=document.getElementById('rd-join');if(join&&st.join)join.value=st.join;
+    const box=document.getElementById('rd-conds');
+    if(box)box.innerHTML='';
+    (st.conds||[]).forEach(c=>rdAddCondRow(c.field,c.op,c.value));
+    rdListPage=Math.max(0,parseInt(st.page)||0);
+    rdExpanded=new Set(st.expanded||[]);
+    rdGroupPages=st.groupPages||{};
+    rdFilterKey=rdFilterStateKey();
+    rdPageByFilter.set(rdFilterKey,rdListPage);
+  }
 }
 const RD_DIR_HIST_KEY='manga_rd_dirs', RD_DIR_HIST_MAX=10;
 function rdDirHist(){
@@ -4192,7 +4235,7 @@ function rdApplyCombo(i){
   rdSel=[];rdRenderFavs();
   document.querySelectorAll('#rd-conds .cond').forEach(el=>el.remove());
   const q=document.getElementById('rd-quick');if(q)q.value='';
-  const join=document.getElementById('rd-join');if(join)join.value=c.join||'and';
+  const join=document.getElementById('rd-join');if(join)uiSelectSetValue(join,c.join||'and');
   (c.conditions||[]).forEach(x=>rdAddCondRow(x.field,x.op,x.value));
   const view=document.getElementById('rd-view');if(view){view.value='grid';localStorage.setItem('manga_rd_view','grid')}
   rdSyncComboViewButton();rdSyncSortControls();rdLoad();
@@ -4371,6 +4414,7 @@ function rdSyncPageKey(){
     const first=rdPageByFilter.keys().next().value;
     if(first!==rdFilterKey)rdPageByFilter.delete(first);
   }
+  rdSavePageState();
 }
 function rdApplyFilterPage(){rdSyncPageKey()}
 function rdMaybeRestorePage(){rdSyncPageKey()}
@@ -4392,9 +4436,8 @@ function rdAddCondRow(field,op,value){
     '<button class="del" onclick="rdRemoveCond(\''+id+'\')">×</button>';
   box.appendChild(div);
   uiSelectRefs(div);
-  uiSelectRefs(div);
-  if(field)div.querySelector('.c-field').value=field;
-  if(op)div.querySelector('.c-op').value=op;
+  if(field)uiSelectSetValue(div.querySelector('.c-field'),field);
+  if(op)uiSelectSetValue(div.querySelector('.c-op'),op);
   if(value)div.querySelector('.c-val').value=value;
   return div;
 }
@@ -4448,7 +4491,7 @@ function rdTurn(d){
   const np=Math.max(0,Math.min(rdListPage+d,max-1));
   if(np===rdListPage)return;
   rdListPage=np;if(rdFilterKey)rdPageByFilter.set(rdFilterKey,rdListPage);rdExpanded.clear();rdGroupPages={};
-  rdLoad(false,true);
+  rdSavePageState();rdLoad(false,true);
   window.scrollTo({top:document.getElementById('rd-grid').offsetTop,behavior:'instant'});
 }
 function rdApplyCols(){
@@ -4499,7 +4542,7 @@ function rdTurnTo(i){
   const np=Math.max(0,Math.min(i,max-1));
   if(np===rdListPage)return;
   rdListPage=np;if(rdFilterKey)rdPageByFilter.set(rdFilterKey,rdListPage);rdExpanded.clear();rdGroupPages={};
-  rdLoad(false,true);
+  rdSavePageState();rdLoad(false,true);
   window.scrollTo({top:document.getElementById('rd-grid').offsetTop,behavior:'instant'});
 }
 function rdOpenPagerJump(e){
@@ -4732,32 +4775,31 @@ function rdPage(d){
   rdPageIdx=n;rdRenderPage();
 }
 // 点击左/右半屏翻页; scroll 模式不拦截点击
-let rdPointerX=null,rdPointerY=null;
-function rdStagePointerDown(e){
-  rdPointerX=e.clientX;rdPointerY=e.clientY;
-}
-function rdStagePointerUp(e){
-  if(rdPointerX==null||rdPointerY==null)return;
-  const dx=e.clientX-rdPointerX,dy=e.clientY-rdPointerY;
-  const startX=rdPointerX,startY=rdPointerY;
-  rdPointerX=rdPointerY=null;
+let rdTouchStartX=null,rdTouchStartY=null;
+const RD_TAP_SLOP=8,RD_SWIPE_MIN=60,RD_SWIPE_RATIO=1.5;
+function rdStageTouchStart(e){
   if(rdMode()==='scroll'||!rdView)return;
+  const t=e.changedTouches[0];
+  rdTouchStartX=t.clientX;rdTouchStartY=t.clientY;
+}
+function rdStageTouchEnd(e){
+  if(rdTouchStartX==null||rdMode()==='scroll'||!rdView)return;
+  const t=e.changedTouches[0];
+  const dx=t.clientX-rdTouchStartX,dy=t.clientY-rdTouchStartY;
+  const sx=rdTouchStartX,sy=rdTouchStartY;
+  rdTouchStartX=rdTouchStartY=null;
   const ax=Math.abs(dx),ay=Math.abs(dy);
-  if(Math.max(ax,ay)>=40){
-    if(ax>=ay){
-      // 横滑: 左右模式决定方向
-      const forward=rdMode()==='lr'?(dx<0):(dx>0);
-      rdPage(forward?1:-1);
-    }else{
-      // 竖滑固定: 上滑下一页, 下滑上一页
-      rdPage(dy<0?1:-1);
-    }
+  // 真点击: 位移极小才认。
+  if(ax<=RD_TAP_SLOP&&ay<=RD_TAP_SLOP){
+    const rect=document.getElementById('rd-stage').getBoundingClientRect();
+    const right=(sx-rect.left)>=rect.width/2;
+    rdPage(right?1:-1);
     return;
   }
-  // 轻点固定: 上半屏上一页, 下半屏下一页
-  const rect=document.getElementById('rd-stage').getBoundingClientRect();
-  const top=startY-rect.top<rect.height/2;
-  rdPage(top?-1:1);
+  // 任何有位移的手势都不再当成点击; 不够阈值就什么都不做。
+  if(Math.max(ax,ay)<RD_SWIPE_MIN)return;
+  if(ax>=ay*RD_SWIPE_RATIO){rdPage(dx>0?-1:1);return}
+  if(ay>=ax*RD_SWIPE_RATIO){rdPage(dy<0?1:-1);return}
 }
 function rdDoClose(){
   document.getElementById('reader-modal').classList.remove('show');
@@ -5638,6 +5680,23 @@ function uiSelectOpen(wrap){
   const r=wrap.getBoundingClientRect();
   menu.style.left=Math.max(4,Math.min(r.left,window.innerWidth-menu.offsetWidth-4))+'px';
   menu.style.top=Math.max(4,Math.min(r.bottom+4,window.innerHeight-menu.offsetHeight-4))+'px';
+}
+function uiSelectSync(sel){
+  if(!sel)return;
+  const wrap=sel.closest&&sel.closest('.ui-select');
+  if(!wrap)return;
+  const btn=wrap.querySelector('.ui-select-btn');
+  if(btn)btn.textContent=uiSelectText(sel,sel.selectedOptions[0]);
+}
+function uiSelectSetValue(sel,value){
+  if(!sel||value==null)return;
+  for(let i=0;i<sel.options.length;i++){
+    if(sel.options[i].value===String(value)){sel.selectedIndex=i;break}
+  }
+  uiSelectSync(sel);
+}
+function uiSelectSyncAll(root){
+  (root||document).querySelectorAll('select[data-ui-select]').forEach(uiSelectSync);
 }
 function uiSelectRefs(root){
   (root||document).querySelectorAll('select:not([data-ui-select])').forEach(sel=>{
