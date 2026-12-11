@@ -2668,7 +2668,8 @@ body.rd-open .nav{display:none}
   border-radius:4px;cursor:pointer;user-select:none}
 .rd-page-jump div.cur{background:#1565c0}
 .rd-stage{flex:1;min-height:0;overflow:hidden;display:flex;align-items:center;
-  justify-content:center;-webkit-overflow-scrolling:touch;overscroll-behavior:contain}
+  justify-content:center;-webkit-overflow-scrolling:touch;overscroll-behavior:contain;
+  touch-action:none}
 .rd-stage.scroll-mode{display:block;overflow-y:auto;overscroll-behavior:contain;
   touch-action:pan-y}
 .rd-stage img{width:100%;max-width:900px;display:block}
@@ -3225,9 +3226,8 @@ body.rd-open .nav{display:none}
   </div>
   <div class="rd-page-jump" id="rd-page-jump"></div>
   <div class="rd-stage" id="rd-stage"
-       onclick="rdStageClick(event)"
-       ontouchstart="rdTouchStart(event)"
-       ontouchend="rdTouchEnd(event)"></div>
+       onpointerdown="rdStagePointerDown(event)"
+       onpointerup="rdStagePointerUp(event)"></div>
 </div>
 
 <script>
@@ -4732,35 +4732,32 @@ function rdPage(d){
   rdPageIdx=n;rdRenderPage();
 }
 // 点击左/右半屏翻页; scroll 模式不拦截点击
-function rdStageClick(e){
-  if(rdSwiped){rdSwiped=false;return;}   // 横滑后浏览器还会补一次 click, 别翻两页
+let rdPointerX=null,rdPointerY=null;
+function rdStagePointerDown(e){
+  rdPointerX=e.clientX;rdPointerY=e.clientY;
+}
+function rdStagePointerUp(e){
+  if(rdPointerX==null||rdPointerY==null)return;
+  const dx=e.clientX-rdPointerX,dy=e.clientY-rdPointerY;
+  const startX=rdPointerX,startY=rdPointerY;
+  rdPointerX=rdPointerY=null;
   if(rdMode()==='scroll'||!rdView)return;
-  const rect=document.getElementById('rd-stage').getBoundingClientRect();
-  const left=e.clientX-rect.left<rect.width/2;
-  const back=rdMode()==='lr'?left:!left;
-  rdPage(back?-1:1);
-}
-let rdTouchX=null,rdTouchY=null,rdSwiped=false;
-function rdTouchStart(e){
-  rdTouchX=e.changedTouches[0].clientX;
-  rdTouchY=e.changedTouches[0].clientY;
-}
-function rdTouchEnd(e){
-  if(rdTouchX==null||rdMode()==='scroll')return;
-  const dx=e.changedTouches[0].clientX-rdTouchX;
-  const dy=e.changedTouches[0].clientY-rdTouchY;
-  rdTouchX=rdTouchY=null;
   const ax=Math.abs(dx),ay=Math.abs(dy);
-  if(ax<40&&ay<40)return;
-  rdSwiped=true;
-  if(ax>=ay){
-    // 横向: 保持原有左右翻页逻辑
-    const forward=rdMode()==='lr'?(dx<0):(dx>0);
-    rdPage(forward?1:-1);
-  }else{
-    // 纵向: 上滑下一页, 下滑上一页
-    rdPage(dy<0?1:-1);
+  if(Math.max(ax,ay)>=40){
+    if(ax>=ay){
+      // 横滑: 左右模式决定方向
+      const forward=rdMode()==='lr'?(dx<0):(dx>0);
+      rdPage(forward?1:-1);
+    }else{
+      // 竖滑固定: 上滑下一页, 下滑上一页
+      rdPage(dy<0?1:-1);
+    }
+    return;
   }
+  // 轻点固定: 上半屏上一页, 下半屏下一页
+  const rect=document.getElementById('rd-stage').getBoundingClientRect();
+  const top=startY-rect.top<rect.height/2;
+  rdPage(top?-1:1);
 }
 function rdDoClose(){
   document.getElementById('reader-modal').classList.remove('show');
@@ -5655,7 +5652,6 @@ function uiSelectRefs(root){
     wrap.appendChild(btn);
   });
 }
-let uiSelectBlockUntil=0;
 document.addEventListener('pointerdown',e=>{
   if(uiSelectMenu){
     if(uiSelectMenu.contains(e.target)){
@@ -5667,9 +5663,8 @@ document.addEventListener('pointerdown',e=>{
     if(uiSelectCurrent&&uiSelectCurrent.contains(e.target)){
       e.preventDefault();e.stopPropagation();uiSelectClose();return;
     }
-    e.preventDefault();e.stopPropagation();uiSelectClose();uiSelectBlockUntil=Date.now()+250;return;
+    e.preventDefault();e.stopPropagation();uiSelectClose();return;
   }
-  if(Date.now()<uiSelectBlockUntil){e.preventDefault();e.stopPropagation();return}
   const trigger=e.target.closest&&e.target.closest('.ui-select-btn');
   if(trigger){
     e.preventDefault();e.stopPropagation();
@@ -5677,7 +5672,8 @@ document.addEventListener('pointerdown',e=>{
   }
 },true);
 document.addEventListener('click',e=>{
-  if(uiSelectMenu||Date.now()<uiSelectBlockUntil){e.preventDefault();e.stopPropagation();}
+  // 只在自定义下拉菜单打开时拦截; 平时绝不能吞掉阅读器翻页等普通点击。
+  if(uiSelectMenu){e.preventDefault();e.stopPropagation();}
 },true);
 window.addEventListener('resize',uiSelectClose);
 function fmtSize(n){if(!n)return'';for(const u of['B','KB','MB','GB']){if(n<1024)return n.toFixed(0)+u;n/=1024}return n.toFixed(1)+'TB'}
